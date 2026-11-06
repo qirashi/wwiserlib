@@ -1,0 +1,195 @@
+#include "sample_banks.h"
+#include "testdata_files.h"
+#include "tree_helpers.h"
+
+#include <span>
+#include <string_view>
+
+using namespace wwiser;
+
+namespace {
+
+std::string_view text_of(std::span<const std::uint8_t> bytes) {
+    return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+}
+
+std::int64_t value_of(Node& node, std::string_view name) {
+    const Field* field = find_field(node, name);
+    REQUIRE(field);
+    return field->int_value();
+}
+
+std::unique_ptr<Root> reparse(const Root& root) {
+    return parse_bank(write_bank(root), root.filename());
+}
+
+}  // namespace
+
+TEST_CASE("set_value changes only the bytes of the field") {
+    const auto original = event_to_media_bank();
+    auto root = parse(original);
+    Object* sound = find_hirc_object(*root, 4004);
+    REQUIRE(sound);
+    Field* parent = find_field(*sound, "DirectParentID");
+    REQUIRE(parent);
+    parent->set_value(std::int64_t{7007});
+
+    const auto bytes = write_bank(*root);
+    REQUIRE(bytes.size() == original.data().size());
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        const bool inside = i >= parent->offset() && i < parent->offset() + 4;
+        if (!inside) {
+            CHECK(bytes[i] == original.data()[i]);
+        }
+    }
+    auto again = parse_bank(bytes, "test.bnk");
+    CHECK(value_of(*find_hirc_object(*again, 4004), "DirectParentID") == 7007);
+}
+
+TEST_CASE("set_value checks the value against the field") {
+    auto root = parse(event_to_media_bank());
+    Object& sound = *find_hirc_object(*root, 4004);
+
+    Field& stream = *find_field(sound, "StreamType");  // u8
+    CHECK_THROWS_AS(stream.set_value(std::int64_t{300}), Error);
+    CHECK_THROWS_AS(stream.set_value(std::string("text")), Error);
+    CHECK_THROWS_AS(find_field(*root, "pData")->set_value(std::int64_t{1}), Error);  // gap: set_bytes
+
+    Field& id = *find_field(sound, "ulID");  // 0xFFFFFFFF is kept as -1, like the reader
+    id.set_value(std::int64_t{0xFFFFFFFF});
+    CHECK(id.int_value() == -1);
+    id.set_value(std::int64_t{4004});
+}
+
+TEST_CASE("set_part edits the bits of a part in the value") {
+    auto root = parse(event_to_media_bank());
+    Object& sound = *find_hirc_object(*root, 4004);
+    Field& bits = *find_field(sound, "uSourceBits");
+    const FieldRef prefetch = find_value(bits.up(), "bPrefetch");  // bit 1
+    REQUIRE(prefetch.is_part());
+    CHECK(&prefetch.field() == &bits);
+
+    prefetch.set_value(std::int64_t{1});
+    CHECK(bits.int_value() == 0x02);
+    CHECK(prefetch.int_value() == 1);
+    CHECK_THROWS_AS(prefetch.set_value(std::int64_t{2}), Error);  // one bit
+
+    bits.set_value(std::int64_t{0x80});
+    CHECK(prefetch.int_value() == 0);
+    CHECK(find_value(sound, "bHasSource").int_value() == 1);
+
+    auto again = reparse(*root);
+    CHECK(value_of(*find_hirc_object(*again, 4004), "uSourceBits") == 0x80);
+}
+
+TEST_CASE("replace_media rebuilds DATA, DIDX and source sizes") {
+    auto root = parse(event_to_media_bank());
+    const std::vector<std::uint8_t> wem(37, 0xAB);
+    CHECK_FALSE(replace_media(*root, 1, wem));
+    REQUIRE(replace_media(*root, 5005, wem));
+
+    const auto again = reparse(*root);
+    REQUIRE(again->error_count() == 0);
+
+    const auto media = bank_media(*again);
+    REQUIRE(media.size() == 2);
+    CHECK(media[0].offset == 0);
+    CHECK(media[0].size == 37);
+    CHECK(media[1].offset == 48);  // aligned to 16
+    CHECK(media[1].size == 5);
+    CHECK(value_of(*find_object(*again, "DataChunk"), "dwChunkSize") == 53);
+    CHECK(value_of(*find_hirc_object(*again, 4004), "uInMemoryMediaSize") == 37);
+
+    const Root* banks[] = {again.get()};
+    const Hierarchy hierarchy(banks);
+    CHECK(text_of(hierarchy.find_media(5005)->bytes()) == std::string(37, '\xAB'));
+    CHECK(text_of(hierarchy.find_media(6006)->bytes()) == "WAVE!");
+
+    // the tree that was edited sees the new data too
+    const Root* edited[] = {root.get()};
+    CHECK(Hierarchy(edited).find_media(5005)->bytes().size() == 37);
+}
+
+TEST_CASE("media of testdata banks can be replaced", "[testdata]") {
+    const auto banks = testdata_files(".bnk", "wotb");
+    if (banks.empty()) {
+        SKIP("no banks in " << WWISER_TESTDATA_DIR << "/wotb");
+    }
+    std::size_t replaced = 0;
+    for (const auto& file : banks) {
+        INFO(path_to_utf8(file));
+        auto root = parse_bank_file(file);
+        const auto media = bank_media(*root);
+        if (media.empty()) {
+            continue;
+        }
+
+        // the same media again gives the same file: DATA layout matches Wwise
+        const auto& first = media.front();
+        const auto same = media_bytes(*root, first);
+        REQUIRE(replace_media(*root, first.id, same));
+        CHECK(write_bank(*root) == read_bytes(file));
+
+        // a bigger .wem moves the others and changes the sizes
+        std::vector<std::uint8_t> bigger = same;
+        bigger.insert(bigger.end(), 100, 0x5A);
+        REQUIRE(replace_media(*root, first.id, bigger));
+        const auto again = reparse(*root);
+        CHECK(again->error_count() == root->error_count());
+
+        const Root* original_banks[] = {root.get()};
+        const Root* new_banks[] = {again.get()};
+        const Hierarchy before(original_banks);
+        const Hierarchy after(new_banks);
+        for (const BankMedia& entry : media) {
+            const auto bytes = after.find_media(entry.id);
+            REQUIRE(bytes);
+            CHECK(text_of(bytes->bytes()) == text_of(before.find_media(entry.id)->bytes()));
+        }
+        for (const Object* item : after.objects()) {
+            for (const MediaRef& ref : Hierarchy::sources(*item)) {
+                if (ref.source_id == first.id && ref.storage == MediaStorage::Bank) {
+                    CHECK(find_field(*ref.source, "uInMemoryMediaSize")->int_value() ==
+                          static_cast<std::int64_t>(bigger.size()));
+                }
+            }
+        }
+        ++replaced;
+    }
+    CHECK(replaced > 0);
+}
+
+TEST_CASE("an edited value keeps the layout of its object") {
+    auto root = parse(event_to_media_bank());
+    Object& sound = *find_hirc_object(*root, 4004);
+    Field& parent = *find_field(sound, "DirectParentID");
+    const auto before = parse_part_again(parent);
+    CHECK(before->children().size() == 1);  // the object alone
+
+    parent.set_value(std::int64_t{7007});
+    CHECK(same_layout(*before, *parse_part_again(parent)));
+}
+
+TEST_CASE("an edited count changes the layout of its object") {
+    auto root = parse(event_to_media_bank());
+    Object& container = *find_hirc_object(*root, 3003);
+    Field& count = *find_field(container, "ulPlayListItem");
+    const auto before = parse_part_again(count);
+
+    count.set_value(std::int64_t{0});
+    CHECK_FALSE(same_layout(*before, *parse_part_again(count)));
+    count.set_value(std::int64_t{2});  // reads past the object: an error node
+    CHECK_FALSE(same_layout(*before, *parse_part_again(count)));
+    count.set_value(std::int64_t{1});
+    CHECK(same_layout(*before, *parse_part_again(count)));
+}
+
+TEST_CASE("a field outside HIRC objects is checked in the whole bank") {
+    auto root = parse(event_to_media_bank());
+    Field& count = *find_field(*root, "NumReleasableHircItem");
+    const auto before = parse_part_again(count);
+    CHECK(before->children().size() == root->children().size());
+
+    count.set_value(std::int64_t{3});
+    CHECK_FALSE(same_layout(*before, *parse_part_again(count)));
+}

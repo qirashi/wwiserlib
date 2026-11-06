@@ -1,0 +1,24 @@
+#pragma once
+
+#include <wwiser/bank_edit.h>
+#include <wwiser/defs.h>
+#include <wwiser/errors.h>
+#include <wwiser/finder.h>
+#include <wwiser/fnv.h>
+#include <wwiser/format.h>
+#include <wwiser/hierarchy.h>
+#include <wwiser/log.h>
+#include <wwiser/music_length.h>
+#include <wwiser/name_db.h>
+#include <wwiser/names.h>
+#include <wwiser/node.h>
+#include <wwiser/package.h>
+#include <wwiser/parser.h>
+#include <wwiser/reader.h>
+#include <wwiser/references.h>
+#include <wwiser/soundbanks_info.h>
+#include <wwiser/value.h>
+#include <wwiser/versions.h>
+#include <wwiser/wem.h>
+#include <wwiser/writer.h>
+#include <wwiser/xml_dumper.h>

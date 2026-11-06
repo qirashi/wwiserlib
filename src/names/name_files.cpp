@@ -1,0 +1,663 @@
+#include <wwiser/errors.h>
+#include <wwiser/names.h>
+#include <wwiser/parser.h>
+
+#include "text.h"
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstdint>
+#include <format>
+#include <optional>
+#include <regex>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+// Companion files with names. Files are scanned line by line with regular
+// expressions instead of being fully parsed: they
+// can be huge and their schema changes between Wwise versions. JSON keeps
+// track of its objects, as the order of their fields isn't fixed.
+
+namespace wwiser {
+namespace {
+
+using std::regex;
+
+// Python re.match: the pattern must match at the start of the line.
+using Groups = std::match_results<std::string_view::const_iterator>;
+
+bool match(const regex& pattern, std::string_view line, Groups& groups) {
+    return std::regex_search(line.begin(), line.end(), groups, pattern, std::regex_constants::match_continuous);
+}
+
+std::string group(const Groups& groups, std::size_t index) {
+    return groups[index].matched ? groups[index].str() : std::string();
+}
+
+std::int64_t parse_id(std::string_view text) {
+    std::int64_t value = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc() || end != text.data() + text.size()) {
+        throw Error(std::format("invalid id {}", text));
+    }
+    return value;
+}
+
+bool contains(std::string_view text, std::string_view part) {
+    return text.find(part) != std::string_view::npos;
+}
+
+// ------------------------------------------------------------------ SoundbanksInfo.xml
+
+// <Thing Id="12345" Name="Play_Thing" ObjectPath="\Default Work Unit\Play_Thing">
+const regex& xml_id_name() {
+    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .*Name="([a-zA-Z0-9_]+)"(.* ObjectPath="(.+?)")?.+)re");
+    return pattern;
+}
+// <Bus Id="12345" Name="Bus Thing 1,2"/>
+const regex& xml_id_bus_name() {
+    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .*Name="([a-zA-Z0-9_()\- ,]+)"(.* ObjectPath="(.+?)")?.+)re");
+    return pattern;
+}
+// <Thing Id="12345" Language="SFX">
+const regex& xml_id() {
+    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .+)re");
+    return pattern;
+}
+const regex& xml_short_name() {
+    static const regex pattern(R"re(^.*<ShortName.*>(.+?)</ShortName.*>)re");
+    return pattern;
+}
+const regex& xml_path() {
+    static const regex pattern(R"re(^.*<Path.*>(.+?)</Path.*>)re");
+    return pattern;
+}
+const regex& xml_object_path() {
+    static const regex pattern(R"re(^.*<ObjectPath.*>(.+?)</ObjectPath.*>)re");
+    return pattern;
+}
+
+// ------------------------------------------------------------------ SoundbanksInfo.json
+
+// The fields of one JSON object ({...}) that name something.
+struct JsonObject {
+    std::string id, name, objpath, path;
+};
+
+// The JSON string whose opening quote is at text[pos], as written (escapes
+// are kept: "\\Events\\Thing"); pos ends after its
+// closing quote, or at the end of the line if it isn't closed.
+std::string_view json_string(std::string_view text, std::size_t& pos) {
+    const std::size_t start = ++pos;
+    while (pos < text.size() && text[pos] != '"') {
+        pos += text[pos] == '\\' ? 2 : 1;
+    }
+    pos = std::min(pos, text.size());
+    const auto out = text.substr(start, pos - start);
+    if (pos < text.size()) {
+        ++pos;  // the closing quote
+    }
+    return out;
+}
+
+// The fields set_json_field keeps.
+bool is_name_key(std::string_view key) noexcept {
+    return key == "Id" || key == "Name" || key == "ShortName" || key == "ObjectPath" || key == "Path";
+}
+
+void set_json_field(JsonObject& object, std::string_view key, std::string value) {
+    if (key == "Id") {
+        object.id = std::move(value);
+    } else if (key == "Name" || key == "ShortName") {  // a ShortName becomes a guidname when it doesn't hash
+        object.name = std::move(value);
+    } else if (key == "ObjectPath") {
+        object.objpath = std::move(value);
+    } else if (key == "Path") {
+        object.path = std::move(value);
+    }
+}
+
+// Reads JSON line by line and hands over each object when it closes, inner
+// objects first. Only string fields (and a numeric "Id") are kept, so the
+// schema doesn't matter.
+class JsonObjects {
+public:
+    explicit JsonObjects(bool unescape) : unescape_(unescape) {}
+
+    template <class OnObject>
+    void feed(std::string_view line, OnObject&& on_object) {
+        std::size_t pos = 0;
+        while (pos < line.size()) {
+            const char c = line[pos];
+            if (c == '{') {
+                open_.emplace_back();
+                key_.clear(), ++pos;
+            } else if (c == '}') {
+                close(on_object);
+                ++pos;
+            } else if (c == '"') {
+                read_string(line, pos);
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                read_number(line, pos);
+            } else {
+                if (c == ',' || c == '[' || c == ']') {
+                    key_.clear();
+                }
+                ++pos;
+            }
+        }
+    }
+
+    // Objects left open at the end of a cut file.
+    template <class OnObject>
+    void finish(OnObject&& on_object) {
+        while (!open_.empty()) {
+            close(on_object);
+        }
+    }
+
+private:
+    template <class OnObject>
+    void close(OnObject& on_object) {
+        key_.clear();
+        if (open_.empty()) {
+            return;
+        }
+        const JsonObject object = std::move(open_.back());
+        open_.pop_back();
+        on_object(object);
+    }
+
+    void read_string(std::string_view line, std::size_t& pos) {
+        const std::string_view text = json_string(line, pos);
+        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+            ++pos;
+        }
+        if (pos < line.size() && line[pos] == ':') {
+            key_.assign(text);
+            ++pos;
+            return;
+        }
+        // only the values that are kept are copied: big files have millions
+        if (!open_.empty() && is_name_key(key_)) {
+            set_json_field(open_.back(), key_, unescape_ ? detail::json_unescape(text) : std::string(text));
+        }
+        key_.clear();
+    }
+
+    void read_number(std::string_view line, std::size_t& pos) {
+        const std::size_t start = pos;
+        while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ']' && line[pos] != ' ' &&
+               line[pos] != '\t') {
+            ++pos;
+        }
+        if (key_ == "Id" && !open_.empty()) {
+            set_json_field(open_.back(), key_, std::string(line.substr(start, pos - start)));
+        }
+        key_.clear();
+    }
+
+    std::vector<JsonObject> open_;
+    std::string key_;
+    bool unescape_ = false;
+};
+
+// ------------------------------------------------------------------ others
+
+// "	1234155799	Play_Thing			\Default Work Unit\Play_Thing	"
+const regex& txt_entry() {
+    static const regex pattern("^\t([0-9]+)\t([^\t]+)[\t ]*([^\t]*)[\t ]*([^\t]*)");
+    return pattern;
+}
+// "static const AkUniqueID THING = 12345U;"
+const regex& header_constant() {
+    static const regex pattern(R"re(^.+ AkUniqueID ([a-zA-Z_][a-zA-Z0-9_]*) = ([0-9]+).*)re");
+    return pattern;
+}
+// "namespace THING", but not "// namespace THING"
+const regex& header_namespace() {
+    static const regex pattern(R"re(^.+[^/].+ namespace ([a-zA-Z_][a-zA-Z0-9_]*).*)re");
+    return pattern;
+}
+// "name(thing) = id" (e.g. "8bit", "English(US)", "3D-Submix_Bus")
+const regex& list_name_id() {
+    static const regex pattern(R"re(^[\t]*([a-zA-Z_0-9][a-zA-Z0-9_()\- ]*)( = )([0-9]+)[ ]*$)re");
+    return pattern;
+}
+
+// Characters that can't be part of a hashname; list lines are split at them.
+constexpr std::u32string_view kListSeparators = U"\t\n\r .<>,;:{}[]()'\"$&/=!\\#@+^`´¨?|~";
+
+bool is_txt_objpath(std::string_view info) {
+    return info.starts_with('\\') || info.starts_with("//");
+}
+
+bool is_txt_path(std::string_view info) {
+    return info.size() > 2 && info[1] == ':' && info[2] == '\\';
+}
+
+// Formats "bgm_%02d"-style names like Python's % operator.
+std::string format_counter(const std::string& name, std::size_t pos, std::size_t spec_size, char conversion,
+                           std::size_t width, int value) {
+    std::string number = conversion == 'x'   ? std::format("{:x}", value)
+                         : conversion == 'X' ? std::format("{:X}", value)
+                                             : std::format("{}", value);
+    if (number.size() < width) {
+        number.insert(0, width - number.size(), '0');
+    }
+    return name.substr(0, pos) + number + name.substr(pos + spec_size);
+}
+
+std::filesystem::path sibling(const std::filesystem::path& bank, std::string_view extension) {
+    auto file = bank;
+    return file.replace_extension(utf8_to_path(extension));
+}
+
+// The same file under any spelling of its path.
+std::string file_key(const std::filesystem::path& file) {
+    std::error_code error;
+    auto real = std::filesystem::weakly_canonical(file, error);
+    if (error) {
+        real = std::filesystem::absolute(file);
+    }
+    return path_to_utf8(real);
+}
+
+bool is_file(const std::filesystem::path& file) {
+    std::error_code error;
+    return std::filesystem::is_regular_file(file, error);
+}
+
+// An .xml report is read unless its .json is there and preferred.
+bool wants_xml(const std::filesystem::path& xml, const CompanionFiles& companions) {
+    return !companions.json_over_xml || !is_file(sibling(xml, ".json"));
+}
+
+// Folders whose SoundbanksInfo is read: all of them, or only those with a
+// bank that has no report of its own.
+std::unordered_set<std::string> shared_info_folders(std::span<const std::filesystem::path> banks,
+                                                    const CompanionFiles& companions) {
+    std::unordered_set<std::string> folders;
+    for (const auto& bank : banks) {
+        if (!companions.shared_only_when_needed || !has_bank_report(bank)) {
+            folders.insert(path_to_utf8(bank.parent_path()));
+        }
+    }
+    return folders;
+}
+
+// The folders of `files`, each once, in the order they first come.
+std::vector<std::filesystem::path> unique_folders(std::span<const std::filesystem::path> files) {
+    std::vector<std::filesystem::path> folders;
+    std::unordered_set<std::string> seen;
+    for (const auto& file : files) {
+        if (seen.insert(path_to_utf8(file.parent_path())).second) {
+            folders.push_back(file.parent_path());
+        }
+    }
+    return folders;
+}
+
+}  // namespace
+
+bool has_bank_report(const std::filesystem::path& bank) {
+    return is_file(sibling(bank, ".json")) || is_file(sibling(bank, ".xml")) || is_file(sibling(bank, ".txt"));
+}
+
+// ------------------------------------------------------------------ loading
+
+bool Names::load_file(const std::filesystem::path& file, TextParser parser) {
+    // A missing file costs one check: the folder of a big
+    // game holds tens of thousands of banks without companion files.
+    if (!is_file(file)) {
+        return false;
+    }
+    const std::string key = file_key(file);
+    if (loaded_files_.contains(key)) {
+        return false;
+    }
+    log(LogLevel::Info, "names: loading " + path_to_utf8(file));
+
+    try {
+        if (const auto text = detail::read_text(file)) {
+            (this->*parser)(*text);
+            if (text_hook_) {
+                text_hook_(file, *text);
+            }
+        } else {
+            log(LogLevel::Info, "names: error reading file " + path_to_utf8(file));
+        }
+    } catch (const std::exception& e) {
+        log(LogLevel::Error, std::format("names: error reading name file {}: {}", path_to_utf8(file), e.what()));
+    }
+    loaded_files_.insert(key);  // even on error, to avoid re-reading a wrong file
+    return true;
+}
+
+bool Names::load_soundbanks_xml(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_xml);
+}
+
+bool Names::load_soundbanks_json(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_json);
+}
+
+bool Names::load_bank_txt(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_txt);
+}
+
+bool Names::load_ids_header(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_header);
+}
+
+bool Names::load_list(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_list);
+}
+
+bool Names::load_database(const std::filesystem::path& file) {
+    // The first database found stays loaded
+    std::error_code error;
+    if (database_) {
+        return false;
+    }
+    if (!std::filesystem::is_regular_file(file, error)) {
+        log(LogLevel::Info, "names: couldn't find " + path_to_utf8(file) + " name file");
+        return false;
+    }
+    log(LogLevel::Info, "names: loading " + path_to_utf8(file));
+    try {
+        database_ = std::make_shared<const NameDb>(NameDb::load(file));
+    } catch (const std::exception& e) {
+        log(LogLevel::Error, std::format("names: error reading name database: {}", e.what()));
+        return false;
+    }
+    return true;
+}
+
+void Names::load_for_banks(std::span<const Root* const> banks, std::span<const std::filesystem::path> extra_lists,
+                           CompanionFiles companions) {
+    if (banks.empty()) {
+        return;
+    }
+    log(LogLevel::Info, "names: loading names");
+
+    std::vector<std::filesystem::path> files;
+    for (const Root* bank : banks) {
+        files.push_back(utf8_to_path(bank->path()) / utf8_to_path(bank->filename()));
+    }
+
+    // bank names double as hashnames; path parts too, just in case (UE4 event banks)
+    for (const Root* bank : banks) {
+        add(std::nullopt, bank->bank_name());
+        const std::string& path = bank->path();
+        const char separator = contains(path, "\\") ? '\\' : '/';
+        for (const auto& part : detail::split_utf8(path, std::u32string(1, separator))) {
+            add(std::nullopt, part);
+        }
+    }
+
+    // from more to less common; the files of a folder are looked for once
+    const auto shared_folders = shared_info_folders(files, companions);
+    std::unordered_set<std::string> folders_read;
+    for (const auto& file : files) {
+        const auto folder = file.parent_path();
+        const std::string folder_key = path_to_utf8(folder);
+        const bool shared = shared_folders.contains(folder_key) && folders_read.insert(folder_key).second;
+        if (shared && wants_xml(folder / "SoundbanksInfo.xml", companions)) {
+            load_soundbanks_xml(folder / "SoundbanksInfo.xml");
+        }
+        if (wants_xml(sibling(file, ".xml"), companions)) {
+            load_soundbanks_xml(sibling(file, ".xml"));
+        }
+        load_bank_txt(sibling(file, ".txt"));
+        if (shared) {
+            load_soundbanks_json(folder / "SoundbanksInfo.json");
+        }
+        load_soundbanks_json(sibling(file, ".json"));
+    }
+
+    // banks may store some extra hashname strings
+    for (const Root* bank : banks) {
+        for (const auto& text : bank->strings()) {
+            add(std::nullopt, text);
+        }
+    }
+
+    // generic lists last; parent folders help with localized banks
+    const auto folders = unique_folders(files);
+    for (const auto& folder : folders) {
+        load_list(folder / "wwnames.txt");
+        load_list(folder / ".." / "wwnames.txt");
+    }
+    // names in CAPS, so less priority
+    for (const auto& folder : folders) {
+        load_ids_header(folder / "Wwise_IDs.h");
+        load_ids_header(folder / ".." / "Wwise_IDs.h");
+    }
+    for (const auto& list : extra_lists) {
+        load_list(list);
+    }
+
+    log(LogLevel::Info, "names: done");
+}
+
+void Names::add_text_id(std::string_view id, std::string_view name, std::string_view objpath, std::string_view path,
+                        bool extended_hash) {
+    add(parse_id(id), name, objpath, path, OnRepeat::NoCaps, extended_hash);
+}
+
+// ------------------------------------------------------------------ parsers
+
+void Names::parse_xml(std::string_view text) {
+    // SoundbanksInfo.xml: <(object) Id="(id)" Name="(name)" ...> or Id plus
+    // <ShortName>/<Path>/<ObjectPath> elements on the next lines.
+    std::string id, name, objpath, path;
+    const auto reset = [&] { id.clear(), name.clear(), objpath.clear(), path.clear(); };
+    bool bus_hash = false;
+    Groups groups;
+
+    for (const std::string_view line : detail::Lines(text)) {
+        bus_hash = contains(line, "<Bus ");  // aux buses follow standard rules
+
+        const bool has_id = contains(line, " Id=\"");
+        if (has_id && contains(line, "Name=\"") && match(bus_hash ? xml_id_bus_name() : xml_id_name(), line, groups)) {
+            if (!id.empty() && !name.empty()) {
+                add_text_id(id, name, objpath, path, bus_hash);
+            }
+            add_text_id(group(groups, 1), group(groups, 2), group(groups, 4), {}, bus_hash);
+            reset();
+            continue;
+        }
+
+        if (has_id && match(xml_id(), line, groups)) {
+            if (!id.empty() && !name.empty()) {
+                add_text_id(id, name, objpath, path);
+            }
+            reset();
+            id = group(groups, 1);
+            continue;
+        }
+
+        if (id.empty()) {
+            continue;
+        }
+        if (contains(line, "<ShortName") && match(xml_short_name(), line, groups)) {
+            name = group(groups, 1);
+        } else if (contains(line, "<ObjectPath") && match(xml_object_path(), line, groups)) {
+            objpath = group(groups, 1);
+        } else if (contains(line, "<Path") && match(xml_path(), line, groups)) {
+            path = group(groups, 1);
+        }
+    }
+    if (!id.empty() && !name.empty()) {
+        add_text_id(id, name, objpath, path, bus_hash);
+    }
+}
+
+void Names::parse_json(std::string_view text) {
+    // SoundbanksInfo.json, read object by object. Taking an "Id" and the
+    // fields after it until the next "Id" would give each bank the name of the
+    // next one when "ShortName" comes before "Id" (Tanks Blitz), and give the
+    // bank the names of its events when they have no "Id". Here the fields of
+    // an object belong to it in any order, and an object with a name but no
+    // "Id" (such events, game parameters) adds the name as a hashname.
+    const auto add_object = [this](const JsonObject& object) {
+        if (object.name.empty()) {
+            return;
+        }
+        if (object.id.empty()) {
+            add(std::nullopt, object.name, object.objpath, object.path, OnRepeat::NoCaps);
+        } else {
+            add_text_id(object.id, object.name, object.objpath, object.path);
+        }
+    };
+    JsonObjects objects(unescape_json_);
+    for (const std::string_view line : detail::Lines(text)) {
+        objects.feed(line, add_object);
+    }
+    objects.finish(add_object);
+}
+
+void Names::parse_txt(std::string_view text) {
+    // <bank>.txt: sections like "Event", "In Memory Audio", then "\t(id)\t(name)\t...\t(path)"
+    constexpr std::array<std::string_view, 3> kBusSections = {"Bus", "Audio Bus", "Auxiliary Bus"};
+    bool bus_hash = false;
+    Groups groups;
+
+    for (const std::string_view line : detail::Lines(text)) {
+        if (!line.starts_with('\t')) {
+            bus_hash = std::ranges::any_of(kBusSections, [&](std::string_view s) { return line.starts_with(s); });
+        }
+        if (!match(txt_entry(), line, groups)) {
+            continue;
+        }
+
+        std::string path, objpath;
+        for (const std::string& info : {group(groups, 3), group(groups, 4)}) {
+            if (is_txt_objpath(info)) {
+                objpath = info;
+            } else if (is_txt_path(info)) {
+                path = info;
+            }
+        }
+        add_text_id(group(groups, 1), group(groups, 2), objpath, path, bus_hash);
+    }
+}
+
+void Names::parse_header(std::string_view text) {
+    // Wwise_IDs.h: "NAME = ID" constants inside namespaces. Pseudo-namespaces
+    // like GROUP take the parent namespace's id, so namespaces are hashed and
+    // repeated ids ignored.
+    Groups groups;
+    for (const std::string_view line : detail::Lines(text)) {
+        if (contains(line, " AkUniqueID ") && match(header_constant(), line, groups)) {
+            add(parse_id(group(groups, 2)), group(groups, 1), {}, {}, OnRepeat::Ignore);
+        } else if (contains(line, " namespace ") && match(header_namespace(), line, groups)) {
+            add(std::nullopt, group(groups, 1));
+        }
+    }
+}
+
+void Names::parse_list(std::string_view text) {
+    // wwnames.txt: "name = id", or any text that is split into possible names
+    std::unordered_set<std::string> processed;
+    Groups groups;
+
+    for (const std::string_view line : detail::Lines(text)) {
+        if (line.empty()) {
+            continue;
+        }
+        if (line.front() == '#') {
+            if (line.starts_with("#@no-fuzzy") || line.starts_with("#@nofuzzy")) {
+                fuzzy_ = false;
+            } else if (line.starts_with("#@repeats-update-caps")) {
+                repeats_update_caps_ = true;
+            }
+            continue;
+        }
+
+        if (match(list_name_id(), line, groups)) {
+            const std::string name = group(groups, 1);
+            if (processed.contains(name)) {
+                continue;
+            }
+            if (group(groups, 3) == "0") {  // id 0: "extended hash" (buses, languages)
+                processed.insert(name);
+                add(std::nullopt, name, {}, {}, OnRepeat::NoCaps, true);
+                continue;
+            }
+        }
+
+        // e.g. "C_PlayMusic( bgm_01 )" in scripts or XML attributes
+        for (auto& part : detail::split_utf8(line, kListSeparators)) {
+            parse_list_part(std::move(part), processed);
+        }
+    }
+}
+
+void Names::parse_list_part(std::string part, std::unordered_set<std::string>& processed) {
+    if (part.empty() || (part[0] >= '0' && part[0] <= '9') || detail::utf8_length(part) > 100) {
+        return;
+    }
+    if (contains(part, "|") || contains(part, "?")) {
+        return;
+    }
+    std::ranges::replace(part, '-', '_');
+
+    // names built at runtime like "bgm_%d": try a few values
+    if (const auto pos = part.find('%'); pos != std::string::npos) {
+        if (pos == 0 || std::ranges::count(part, '%') > 1 || pos + 1 >= part.size()) {
+            return;
+        }
+        char conversion = part[pos + 1];
+        int digits = 2;
+        std::size_t width = 0;
+        std::size_t spec_size = 2;
+        if (conversion == '0') {
+            if (pos + 3 >= part.size() || part[pos + 2] < '0' || part[pos + 2] > '9') {
+                return;
+            }
+            width = static_cast<std::size_t>(part[pos + 2] - '0');
+            digits = std::min(static_cast<int>(width), 4);  // avoid too many names
+            conversion = part[pos + 3];
+            spec_size = 4;
+        }
+        int base = 0;
+        if (conversion == 'd' || conversion == 'i' || conversion == 'u') {
+            base = 10;
+        } else if (conversion == 'x' || conversion == 'X') {
+            base = 16;
+        } else {
+            return;
+        }
+        int limit = 1;
+        for (int i = 0; i < digits; ++i) {
+            limit *= base;
+        }
+        for (int value = 0; value < limit; value += base) {  // step is the base
+            add_list_name(format_counter(part, pos, spec_size, conversion, width, value), processed);
+        }
+        return;
+    }
+
+    // some games end names with _ but shouldn't; vars often start with _
+    if (part.ends_with('_')) {
+        add_list_name(part.substr(0, part.size() - 1), processed);
+    }
+    if (part.starts_with('_')) {
+        add_list_name(part.substr(1), processed);
+    }
+    add_list_name(part, processed);
+}
+
+void Names::add_list_name(const std::string& name, std::unordered_set<std::string>& processed) {
+    if (!processed.insert(name).second) {
+        return;
+    }
+    add(std::nullopt, name, {}, {}, repeats_update_caps_ ? OnRepeat::UpdateCaps : OnRepeat::NoCaps);
+}
+
+}  // namespace wwiser

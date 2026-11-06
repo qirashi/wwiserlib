@@ -1,0 +1,45 @@
+{
+    "version": 6,
+    "configurePresets": [
+        {
+            "name": "gcc",
+            "displayName": "Ninja + GCC, Debug",
+            "generator": "Ninja",
+            "binaryDir": "${sourceDir}/build/gcc",
+            "cacheVariables": {
+                "CMAKE_CXX_COMPILER": "g++",
+                "CMAKE_BUILD_TYPE": "Debug"
+            }
+        },
+        {
+            "name": "gcc-release",
+            "displayName": "Ninja + GCC, Release",
+            "inherits": "gcc",
+            "binaryDir": "${sourceDir}/build/gcc-release",
+            "installDir": "${sourceDir}/build/release",
+            "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Release"
+            }
+        },
+        {
+            "name": "msvc",
+            "displayName": "Visual Studio 2026 x64, without tests",
+            "generator": "Visual Studio 18 2026",
+            "architecture": "x64",
+            "binaryDir": "${sourceDir}/build/msvc",
+            "cacheVariables": {
+                "WWISER_BUILD_TESTS": "OFF"
+            }
+        }
+    ],
+    "buildPresets": [
+        { "name": "gcc", "configurePreset": "gcc" },
+        { "name": "gcc-release", "configurePreset": "gcc-release" },
+        { "name": "msvc-debug", "configurePreset": "msvc", "configuration": "Debug" },
+        { "name": "msvc-release", "configurePreset": "msvc", "configuration": "Release" }
+    ],
+    "testPresets": [
+        { "name": "gcc", "configurePreset": "gcc", "output": { "outputOnFailure": true } },
+        { "name": "gcc-release", "configurePreset": "gcc-release", "output": { "outputOnFailure": true } }
+    ]
+}
