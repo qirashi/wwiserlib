@@ -26,9 +26,15 @@ public:
 };
 
 // The file is not a supported bank. Rejects the bank.
-class VersionError final : public Error {
+class VersionError : public Error {
 public:
     using Error::Error;
+};
+
+// An encrypted header needs a key that can be used to read it.
+class XorpadError final : public VersionError {
+public:
+    using VersionError::VersionError;
 };
 
 }  // namespace wwiser

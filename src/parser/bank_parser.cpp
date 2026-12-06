@@ -59,6 +59,9 @@ std::optional<std::vector<std::uint8_t>> find_xorpad(const std::string& bank_fol
     if (options.xorpad) {
         return *options.xorpad;
     }
+    if (!options.search_xorpad) {
+        return std::nullopt;
+    }
     const auto file =
         bank_folder.empty() ? std::filesystem::path("xorpad.bin") : utf8_to_path(bank_folder) / "xorpad.bin";
     try {
@@ -178,10 +181,13 @@ std::unique_ptr<Reader> read_bank_file(const std::filesystem::path& file, const 
     return std::make_unique<Reader>(std::move(bytes.data), std::move(*bytes.disk));
 }
 
-std::vector<std::uint8_t> load_xorpad(const Root& root, const ParseOptions& options) {
+std::vector<std::uint8_t> load_xorpad(const Root& root, const ParseOptions& options, std::size_t version_end) {
     auto xorpad = find_xorpad(root.path(), options);
     if (!xorpad) {
-        throw VersionError("encrypted bank version (needs xorpad.bin)");
+        throw XorpadError("encrypted bank version (needs xorpad.bin)");
+    }
+    if (xorpad->size() < version_end) {
+        throw XorpadError("xorpad.bin is too short for the encrypted bank version");
     }
     return std::move(*xorpad);
 }
@@ -231,9 +237,12 @@ std::uint32_t check_header(Reader& reader, Root& root, const ParseOptions& optio
         root.set_custom(true);
     }
     if ((version & 0x0FFFF000u) != 0) {
-        reader.set_xorpad(load_xorpad(root, options));
+        reader.set_xorpad(load_xorpad(root, options, reader.position()));
         reader.skip(-4);
         version = reader.u32();
+        if ((version & 0x0FFFF000u) != 0) {
+            throw XorpadError("xorpad.bin did not decode the encrypted bank version");
+        }
     }
 
     root.set_version(version);
@@ -254,11 +263,18 @@ std::unique_ptr<Root> parse_reader(std::unique_ptr<Reader> reader, std::string f
     Reader& r = root->reader();
 
     const auto version = check_header(r, *root, options, logger);
-    if (version <= kAkbkMaxVersion) {
-        detail::parse_akbk_chunk(root->node("chunk"));
-    }
-    while (!r.eof()) {
-        detail::parse_chunk(root->node("chunk"));
+    try {
+        if (version <= kAkbkMaxVersion) {
+            detail::parse_akbk_chunk(root->node("chunk"));
+        }
+        while (!r.eof()) {
+            detail::parse_chunk(root->node("chunk"));
+        }
+    } catch (const Error& error) {
+        if (!r.xorpad().empty()) {
+            throw XorpadError(std::format("could not read the encrypted bank with xorpad.bin: {}", error.what()));
+        }
+        throw;
     }
     root->shrink_children();
     return root;
@@ -278,6 +294,74 @@ std::unique_ptr<Root> parse_bank_file(const std::filesystem::path& file, const P
                                       const Logger& logger) {
     return parse_reader(read_bank_file(file, options), path_to_utf8(file.filename()), path_to_utf8(file.parent_path()),
                         options, logger);
+}
+
+namespace {
+
+constexpr std::size_t kXorpadSize = kChunkHeaderSize + 4 * sizeof(std::uint32_t);
+
+template <class Parse>
+std::vector<XorpadCandidate> xorpad_candidates(std::span<const std::uint8_t> header, const XorpadHints& hints,
+                                               const Parse& parse) {
+    std::vector<XorpadCandidate> candidates;
+    if (header.size() < kXorpadSize || !std::equal(kBkhd.bytes.begin(), kBkhd.bytes.end(), header.begin())) {
+        return candidates;
+    }
+    const bool big_endian = u32_at(header, 4, false) > u32_at(header, 4, true);
+    if (u32_at(header, 4, big_endian) < kXorpadSize - kChunkHeaderSize ||
+        (u32_at(header, kChunkHeaderSize, big_endian) & 0x0FFFF000u) == 0) {
+        return candidates;
+    }
+
+    for (const auto version : known_bank_versions()) {
+        if (version <= kOldDataMaxVersion || (hints.version && *hints.version != version)) {
+            continue;
+        }
+        // Feedback and unused flags are normally zero. Newer headers store
+        // the data alignment in this word (16 for the standard layout).
+        const std::array words{version, hints.bank_id, version <= 122 ? hints.language_id : hints.language_hash,
+                               version >= 135 ? 16u : 0u};
+        std::vector<std::uint8_t> key(kXorpadSize);
+        for (std::size_t offset = kChunkHeaderSize; offset < key.size(); ++offset) {
+            const auto index = offset - kChunkHeaderSize;
+            const auto byte = index % sizeof(std::uint32_t);
+            const auto shift = (big_endian ? sizeof(std::uint32_t) - 1 - byte : byte) * 8;
+            key[offset] = header[offset] ^ static_cast<std::uint8_t>(words[index / sizeof(std::uint32_t)] >> shift);
+        }
+        ParseOptions options{.xorpad = std::move(key), .search_xorpad = false};
+        try {
+            const auto bank = parse(options);
+            if (bank->error_count() == 0 && bank->children().size() > 1) {
+                candidates.push_back({version, std::move(*options.xorpad)});
+            }
+        } catch (const Error&) {
+            // This version does not describe the bank.
+        }
+    }
+    return candidates;
+}
+
+}  // namespace
+
+std::vector<XorpadCandidate> recover_xorpad(const std::filesystem::path& file, const XorpadHints& hints) {
+    std::ifstream stream(file, std::ios::binary);
+    std::array<std::uint8_t, kXorpadSize> header{};
+    stream.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    if (!stream) {
+        return {};
+    }
+    return xorpad_candidates(header, hints,
+                             [&](const ParseOptions& options) { return parse_bank_file(file, options); });
+}
+
+std::vector<XorpadCandidate> recover_xorpad(std::vector<std::uint8_t> data, const XorpadHints& hints) {
+    const Reader source(std::move(data));
+    if (source.size() < kXorpadSize) {
+        return {};
+    }
+    return xorpad_candidates(source.view(0, kXorpadSize), hints, [&](const ParseOptions& options) {
+        return parse_reader(source.copy(), "bank.bnk", {}, options);
+    });
 }
 
 }  // namespace wwiser

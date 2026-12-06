@@ -19,9 +19,9 @@ class Names;
 class Reader;
 
 struct ParseOptions {
-    // Key for banks with an encrypted header (World of Tanks). When empty,
-    // xorpad.bin next to the bank is used.
+    // Key for banks with an encrypted header (World of Tanks).
     std::optional<std::vector<std::uint8_t>> xorpad;
+    bool search_xorpad = true;  // without a key, look for xorpad.bin next to the bank
 };
 
 // Parses one bank. Throws ReaderError, VersionError or Error when the bank
@@ -39,6 +39,24 @@ std::unique_ptr<Root> parse_bank_file(const std::filesystem::path& file, const P
 // the DATA payload, or whole when the payload can't be told apart. For a
 // quick look at the other chunks. Throws ReaderError if it can't be read.
 std::vector<std::uint8_t> read_bank_without_media(const std::filesystem::path& file, const ParseOptions& options = {});
+
+// Plaintext hypotheses for the bank ID and language in an encrypted BKHD.
+struct XorpadHints {
+    std::uint32_t bank_id = 0;
+    std::uint32_t language_hash = 0;  // v123 and later
+    std::uint32_t language_id = 0;    // through v122
+    std::optional<std::uint32_t> version;
+};
+
+struct XorpadCandidate {
+    std::uint32_t version;
+    std::vector<std::uint8_t> key;
+};
+
+// Tries supported versions for the 24-byte BKHD key. The ID, language and
+// standard header flags are hypotheses. Candidates must parse without errors.
+std::vector<XorpadCandidate> recover_xorpad(const std::filesystem::path& file, const XorpadHints& hints);
+std::vector<XorpadCandidate> recover_xorpad(std::vector<std::uint8_t> data, const XorpadHints& hints);
 
 // How to order banks that share the same id and language.
 enum class MultibankMode : std::uint8_t {
