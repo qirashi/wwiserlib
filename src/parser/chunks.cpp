@@ -15,6 +15,8 @@ namespace {
 
 using ChunkReader = void (*)(Object&);
 
+constexpr std::uint32_t kBankTypeAndHashVersion = 143;
+
 // Star Fox Zero / Star Fox Guard (v112) set the feedback flag in every bank but
 // have no feedback data.
 constexpr std::array<std::int64_t, 2> kV112BuggyProjectIds = {0x000004A0, 0x00000950};
@@ -58,7 +60,7 @@ std::int64_t header_padding(std::uint32_t version, std::int64_t chunk_size) {
         return chunk_size - 0x18;
     if (version <= 76)
         return chunk_size - 0x10;
-    if (version <= 141)
+    if (version < kBankTypeAndHashVersion)
         return chunk_size - 0x14;
     return chunk_size - 0x14 - 0x04 - 0x10;
 }
@@ -113,7 +115,7 @@ void process_bank_header(Object& chunk) {
         project_id = obj.last_int();
     }
 
-    if (version > 141) {
+    if (version >= kBankTypeAndHashVersion) {
         obj.u32("dwSoundBankType").fmt(luts::AkBankTypeEnum);
         obj.gap("abyBankHash", 0x10);
     }
@@ -225,6 +227,17 @@ void parse_old_string_mapping(Object& chunk) {
     }
 }
 
+void read_string_mapping_group(Object& group) {
+    group.u32x("uiType").fmt(luts::AKBKStringType);
+    group.u32x("uiSize");
+    for (Object& entry : group.list("BankIDToFileName", "AKBKHashHeader", group.last_field())) {
+        entry.tid("bankID").fnv(HashType::Bank);
+        entry.u8("stringsize");
+        entry.str("FileName", entry.last_int());
+        group.root().add_string(std::get<std::string>(entry.lastval()));
+    }
+}
+
 void process_string_mapping_chunk(Object& chunk) {
     // CAkBankMgr::ProcessStringMappingChunk
     chunk.set_name("StringMappingChunk");
@@ -233,13 +246,15 @@ void process_string_mapping_chunk(Object& chunk) {
         return;
     }
 
-    chunk.u32x("uiType").fmt(luts::AKBKStringType);
-    chunk.u32x("uiSize");
-    for (Object& entry : chunk.list("BankIDToFileName", "AKBKHashHeader", chunk.last_field())) {
-        entry.tid("bankID").fnv(HashType::Bank);
-        entry.u8("stringsize");
-        entry.str("FileName", entry.last_int());
-        chunk.root().add_string(std::get<std::string>(entry.lastval()));
+    const auto end = *chunk.bound_end();
+    if (chunk.position() == end) {
+        return;
+    }
+
+    // Keep the existing tree layout for the first group.
+    read_string_mapping_group(chunk);
+    while (chunk.position() < end) {
+        read_string_mapping_group(chunk.node("StringMappingGroup"));
     }
 }
 

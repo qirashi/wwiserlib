@@ -93,9 +93,17 @@ HircReader find_hirc_reader(std::uint32_t version, std::int64_t hirc_type) noexc
 void read_hirc_item(Object& item, std::uint32_t version) {
     // AkBank::AKBKSubHircSection
     Field& type = version <= 48 ? item.u32x("eHircType") : item.u8x("eHircType");
-    type.fmt(item.root().defs().hirc_type());
     const auto hirc_type = type.int_value();
+    // Older banks use 0x17 for AudioDevice through v126, then leave it unused until v168.
+    const bool unknown_sidechain_type = hirc_type == 0x17 && version > 126 && version < 168;
+    if (!unknown_sidechain_type) {
+        type.fmt(item.root().defs().hirc_type());
+    }
     item.u32x("dwSectionSize").bound_parent();
+    if (unknown_sidechain_type) {
+        item.consume();
+        return;
+    }
 
     try {
         if (const auto reader = find_hirc_reader(version, hirc_type)) {

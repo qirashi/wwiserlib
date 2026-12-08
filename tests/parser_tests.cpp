@@ -39,6 +39,56 @@ TEST_CASE("parses header, media index and data") {
     CHECK(child_object(*root, 2).name() == "DataChunk");
 }
 
+TEST_CASE("bank type and hash start at bank version 143") {
+    SECTION("v142 uses the original header") {
+        BankBuilder header;
+        header.u32(142).u32(1).u32(0).u32(16).u32(0).zeros(4);
+        BankBuilder bank;
+        bank.chunk("BKHD", header);
+
+        const auto root = parse(bank);
+        CHECK(root->error_count() == 0);
+        const auto& fields = object_of(child_object(*root, 0), "AkBankHeader");
+        CHECK(field_of(fields, "padding").size() == 4);
+    }
+
+    SECTION("v143 reads the type and hash") {
+        BankBuilder header;
+        header.u32(143).u32(1).u32(0).u32(16).u32(0).u32(30).zeros(16).zeros(4);
+        BankBuilder bank;
+        bank.chunk("BKHD", header);
+
+        const auto root = parse(bank);
+        CHECK(root->error_count() == 0);
+        const auto& fields = object_of(child_object(*root, 0), "AkBankHeader");
+        CHECK(field_of(fields, "dwSoundBankType").int_value() == 30);
+        CHECK(field_of(fields, "abyBankHash").size() == 16);
+        CHECK(field_of(fields, "padding").size() == 4);
+    }
+}
+
+TEST_CASE("parses all string mapping groups") {
+    BankBuilder mappings;
+    mappings.u32(1).u32(1).u32(100).u8(5).tag("first");
+    mappings.u32(1).u32(1).u32(200).u8(6).tag("second");
+    BankBuilder bank;
+    bank.chunk("BKHD", bank_header_v135(1)).chunk("STID", mappings);
+
+    const auto root = parse(bank);
+    CHECK(root->error_count() == 0);
+    CHECK(root->skip_count() == 0);
+    CHECK(root->strings() == std::vector<std::string>{"first", "second"});
+}
+
+TEST_CASE("accepts an empty string mapping chunk") {
+    BankBuilder bank;
+    bank.chunk("BKHD", bank_header_v135(1)).chunk("STID", BankBuilder{});
+
+    const auto root = parse(bank);
+    CHECK(root->error_count() == 0);
+    CHECK(root->strings().empty());
+}
+
 TEST_CASE("rejects files that are not banks") {
     BankBuilder not_bank;
     not_bank.tag("RIFF").u32(4).u32(0);

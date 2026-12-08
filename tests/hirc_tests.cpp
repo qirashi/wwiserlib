@@ -81,6 +81,28 @@ TEST_CASE("unknown HIRC types become skipped blocks") {
     CHECK(item.children().back()->kind() == NodeKind::Skip);
 }
 
+TEST_CASE("SidechainMix is only parsed from v168") {
+    BankBuilder hirc;
+    hirc.u32(1).u8(0x17).u32(12).u32(1).u32(2).u32(0);
+
+    const auto older = parse(bank_with_hirc(hirc));
+    CHECK(older->error_count() == 0);
+    CHECK(older->skip_count() == 1);
+    const auto& item = child_object(hirc_item_list(*older), 0);
+    CHECK(item.name() == "AkListLoadedItem");
+    CHECK(field_of(item, "eHircType").formatter()->lookup_table() == nullptr);
+
+    BankBuilder header;
+    header.u32(168).u32(1).u32(0).u32(16).u32(0).u32(0).zeros(16);
+    BankBuilder bank;
+    bank.chunk("BKHD", header).chunk("HIRC", hirc);
+
+    const auto newer = parse(bank);
+    CHECK(newer->error_count() == 0);
+    CHECK(newer->skip_count() == 0);
+    CHECK(child_object(hirc_item_list(*newer), 0).name() == "CAkSidechainMixIndexable");
+}
+
 TEST_CASE("object overflowing its chunk is recorded as an error") {
     BankBuilder hirc;
     hirc.u32(1);
