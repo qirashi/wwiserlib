@@ -194,9 +194,10 @@ TEST_CASE("a source is pointed to another .wem") {
 }
 
 TEST_CASE("music tracks of testdata banks get the length of a new source", "[testdata]") {
-    const auto banks = testdata_files(".bnk", "wotb");
+    const auto dir = game_testdata_dir();
+    const auto banks = testdata_files(".bnk", dir);
     if (banks.empty()) {
-        SKIP("no banks in " << WWISER_TESTDATA_DIR << "/wotb");
+        SKIP("no banks in " << path_to_utf8(dir));
     }
     std::size_t tracks = 0;
     for (const auto& file : banks) {

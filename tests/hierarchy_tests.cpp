@@ -84,7 +84,7 @@ TEST_CASE("hierarchy links stay in the bank of the object") {
 
 TEST_CASE("busses of testdata Init.bnk make one tree", "[testdata]") {
     namespace fs = std::filesystem;
-    const fs::path path = utf8_to_path(WWISER_TESTDATA_DIR) / "wotb" / "Init.bnk";
+    const fs::path path = game_testdata_dir() / "Init.bnk";
     if (!fs::is_regular_file(path)) {
         SKIP("no " << path_to_utf8(path));
     }
@@ -115,9 +115,9 @@ TEST_CASE("busses of testdata Init.bnk make one tree", "[testdata]") {
 
 TEST_CASE("in-bank media of testdata events is in DIDX", "[testdata]") {
     namespace fs = std::filesystem;
-    const fs::path dir = utf8_to_path(WWISER_TESTDATA_DIR) / "wotb";
+    const fs::path dir = game_testdata_dir();
     if (!fs::is_directory(dir)) {
-        SKIP("no banks in " << WWISER_TESTDATA_DIR << "/wotb");
+        SKIP("no banks in " << path_to_utf8(dir));
     }
 
     std::size_t events = 0;

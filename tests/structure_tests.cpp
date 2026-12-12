@@ -270,9 +270,10 @@ TEST_CASE("the first media of a bank creates DIDX and DATA, the last removes the
 }
 
 TEST_CASE("structural edits of testdata banks", "[testdata]") {
-    const auto files = testdata_files(".bnk", "wotb");
+    const auto dir = game_testdata_dir();
+    const auto files = testdata_files(".bnk", dir);
     if (files.empty()) {
-        SKIP("no banks in " << WWISER_TESTDATA_DIR << "/wotb");
+        SKIP("no banks in " << path_to_utf8(dir));
     }
     const std::vector<std::uint8_t> wem(1000, 0x42);
     for (const auto& file : files) {

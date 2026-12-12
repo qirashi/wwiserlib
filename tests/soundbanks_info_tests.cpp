@@ -294,7 +294,7 @@ TEST_CASE("a report the names read is read again from their text") {
 }
 
 TEST_CASE("testdata SoundbanksInfo", "[testdata]") {
-    const auto file = testdata_dir() / "wotb" / "SoundbanksInfo.json";
+    const auto file = game_testdata_dir() / "SoundbanksInfo.json";
     if (!std::filesystem::exists(file)) {
         SKIP("no " << path_to_utf8(file));
     }

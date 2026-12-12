@@ -111,9 +111,10 @@ TEST_CASE("replace_media rebuilds DATA, DIDX and source sizes") {
 }
 
 TEST_CASE("media of testdata banks can be replaced", "[testdata]") {
-    const auto banks = testdata_files(".bnk", "wotb");
+    const auto dir = game_testdata_dir();
+    const auto banks = testdata_files(".bnk", dir);
     if (banks.empty()) {
-        SKIP("no banks in " << WWISER_TESTDATA_DIR << "/wotb");
+        SKIP("no banks in " << path_to_utf8(dir));
     }
     std::size_t replaced = 0;
     for (const auto& file : banks) {

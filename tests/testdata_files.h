@@ -16,11 +16,15 @@ inline std::filesystem::path testdata_dir() {
     return wwiser::utf8_to_path(WWISER_TESTDATA_DIR);
 }
 
-// All files with that extension under testdata/<subdir>, sorted.
-inline std::vector<std::filesystem::path> testdata_files(std::string_view extension, std::string_view subdir = {}) {
+inline std::filesystem::path game_testdata_dir() {
+    return testdata_dir() / "game";
+}
+
+// All files with that extension under dir, sorted.
+inline std::vector<std::filesystem::path> testdata_files(std::string_view extension,
+                                                         const std::filesystem::path& dir = testdata_dir()) {
     namespace fs = std::filesystem;
     std::vector<fs::path> files;
-    const fs::path dir = testdata_dir() / wwiser::utf8_to_path(subdir);
     if (!fs::is_directory(dir)) {
         return files;
     }
