@@ -17,6 +17,13 @@ public:
     const LutFormatter& rtpc_parameter_id() const noexcept { return *rtpc_parameter_id_; }
     const LutFormatter& modulator_prop_id() const noexcept { return *modulator_prop_id_; }
     const LutFormatter& rtpc_accum() const noexcept { return *rtpc_accum_; }
+    // Semantic names are stable even when the serialized numeric IDs change.
+    std::optional<std::string_view> rtpc_source_name(std::int64_t id) const noexcept {
+        return rtpc_type().find(id);
+    }
+    std::optional<std::string_view> rtpc_accum_name(std::int64_t id) const noexcept {
+        return rtpc_accum().find(id);
+    }
     const LutFormatter& action_type() const noexcept { return *action_type_; }
     const LutFormatter& source_type() const noexcept { return *source_type_; }
     const LutFormatter& prop_id() const noexcept { return *prop_id_; }
