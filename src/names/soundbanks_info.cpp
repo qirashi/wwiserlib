@@ -1,5 +1,6 @@
 #include <wwiser/errors.h>
 #include <wwiser/fnv.h>
+#include <wwiser/names.h>
 #include <wwiser/parser.h>
 #include <wwiser/soundbanks_info.h>
 
@@ -322,6 +323,38 @@ void read_json_groups(JsonReader& json, bool state, GroupValues& values) {
     });
 }
 
+std::optional<InfoStreamedFiles> read_json_streamed(JsonReader& json) {
+    if (json.peek() == '[') {
+        InfoStreamedFiles streamed;
+        json_objects(json, [&] {
+            InfoStreamedFile file;
+            json.object([&](std::string_view key) {
+                if (key == "Id") {
+                    file.id = parse_u32(json.text_value());
+                } else if (key == "Language") {
+                    file.language = json.text_value();
+                } else {
+                    json.skip_value();
+                }
+            });
+            if (file.id != 0) {
+                streamed.files.push_back(std::move(file));
+            }
+        });
+        return streamed;
+    }
+    const char first = json.peek();
+    if (first == 't' || first == 'f' || first == '"') {
+        const auto value = json.text_value();
+        if (value == "true" || value == "false") {
+            return InfoStreamedFiles{{}, value == "true"};
+        }
+    } else {
+        json.skip_value();
+    }
+    return std::nullopt;
+}
+
 InfoEvent read_json_event(JsonReader& json) {
     InfoEvent event;
     json.object([&](std::string_view key) {
@@ -333,6 +366,8 @@ InfoEvent read_json_event(JsonReader& json) {
             event.default_switch = json.text_value();
         } else if (key == "SwitchContainers") {
             json_objects(json, [&] { event.switches.push_back(read_json_switch_node(json)); });
+        } else if (key == "ReferencedStreamedFiles") {
+            event.streamed = read_json_streamed(json);
         } else if (key.starts_with("Duration")) {
             const auto value = json.text_value();
             read_duration(key, value, event.duration);
@@ -592,7 +627,18 @@ private:
                     read_duration(key, value, event.duration);
                 }
             }
+            const auto streamed = tag.attribute("ReferencedStreamedFiles");
+            if (streamed == "true" || streamed == "false") {
+                event.streamed = InfoStreamedFiles{{}, streamed == "true"};
+            }
             event_ = tag.empty ? nullptr : &event;
+        } else if (tag.name == "ReferencedStreamedFiles" && parent(0) == "Event" && event_) {
+            event_->streamed.emplace();
+        } else if (tag.name == "File" && parent(0) == "ReferencedStreamedFiles" && parent(1) == "Event" && event_ &&
+                   event_->streamed) {
+            if (const auto id = parse_u32(tag.attribute("Id")); id != 0) {
+                event_->streamed->files.push_back({id, tag.attribute("Language")});
+            }
         } else if ((tag.name == "ShortName" || tag.name == "Path") && parent(0) == "SoundBank" && !banks_.empty() &&
                    !tag.empty) {
             (tag.name == "ShortName" ? banks_.back().name : banks_.back().path) = inner_text(pos);
@@ -664,6 +710,143 @@ std::vector<InfoBank> read_xml(std::string_view text, GroupValues& values) {
 }
 
 }  // namespace
+
+const PluginInfo* Names::plugin(std::uint32_t id) const {
+    const auto it = plugins_.find(id);
+    return it == plugins_.end() ? nullptr : &it->second;
+}
+
+void Names::add_plugins(std::vector<PluginInfo> plugins) {
+    for (auto& info : plugins) {
+        if (info.id == 0 || info.id == 0xffffffffu || (info.name.empty() && info.dll.empty())) {
+            continue;
+        }
+        auto& row = plugins_[info.id];
+        row.id = info.id;
+        if (row.name.empty()) {
+            row.name = std::move(info.name);
+        }
+        if (row.dll.empty()) {
+            row.dll = std::move(info.dll);
+        }
+    }
+}
+
+void Names::parse_plugin_json(std::string_view text) {
+    JsonReader reader(text);
+    std::vector<PluginInfo> plugins;
+    reader.object([&](std::string_view root) {
+        if (root != "PluginInfo") {
+            reader.skip_value();
+            return;
+        }
+        reader.object([&](std::string_view key) {
+            if (key != "Plugins") {
+                reader.skip_value();
+                return;
+            }
+            reader.array([&] {
+                PluginInfo info;
+                reader.object([&](std::string_view field) {
+                    if (field == "ID" || field == "Id") {
+                        const auto value = reader.text_value();
+                        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), info.id);
+                        if (error != std::errc() || end != value.data() + value.size()) {
+                            info.id = 0;
+                        }
+                    } else if (field == "Name" || field == "DLL") {
+                        if (reader.peek() == '"') {
+                            (field == "Name" ? info.name : info.dll) = reader.text_value();
+                        } else {
+                            reader.skip_value();
+                        }
+                    } else {
+                        reader.skip_value();
+                    }
+                });
+                plugins.push_back(std::move(info));
+            });
+        });
+    });
+    add_plugins(std::move(plugins));
+}
+
+void Names::parse_plugin_xml(std::string_view text) {
+    std::vector<PluginInfo> plugins;
+    std::vector<std::string_view> open;
+    std::size_t pos = 0;
+    while ((pos = text.find('<', pos)) != std::string_view::npos) {
+        if (const auto end = skip_special(text, pos)) {
+            pos = *end;
+            continue;
+        }
+        const auto tag = read_tag(text, pos, true);
+        if (!tag) {
+            break;
+        }
+        pos = tag->end;
+        if (tag->closing) {
+            if (!open.empty() && open.back() == tag->name) {
+                open.pop_back();
+            }
+            continue;
+        }
+        if (tag->name == "Plugin" && open.size() == 2 && open[0] == "PluginInfo" && open[1] == "Plugins") {
+            PluginInfo info;
+            auto id = tag->attribute("ID");
+            if (id.empty()) {
+                id = tag->attribute("Id");
+            }
+            const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), info.id);
+            if (error == std::errc() && end == id.data() + id.size()) {
+                info.name = tag->attribute("Name");
+                info.dll = tag->attribute("DLL");
+                plugins.push_back(std::move(info));
+            }
+        }
+        if (!tag->empty) {
+            open.push_back(tag->name);
+        }
+    }
+    add_plugins(std::move(plugins));
+}
+
+void Names::parse_xml_paths(std::string_view text) {
+    std::vector<XmlTag> open;
+    std::size_t pos = 0;
+    while ((pos = text.find('<', pos)) != std::string_view::npos) {
+        if (const auto end = skip_special(text, pos)) {
+            pos = *end;
+            continue;
+        }
+        auto tag = read_tag(text, pos, true);
+        if (!tag) {
+            break;
+        }
+        pos = tag->end;
+        if (tag->closing) {
+            if (!open.empty() && open.back().name == tag->name) {
+                open.pop_back();
+            }
+            continue;
+        }
+        if (!open.empty() && open.front().name == "SoundBanksInfo") {
+            if (tag->name == "ObjectPath" && !tag->empty) {
+                const auto end = text.find('<', pos);
+                if (end != std::string_view::npos) {
+                    const auto& parent = open.back();
+                    add_xml_path(parent.attribute("Id"), parent.attribute("Name"),
+                                 xml_unescape(text.substr(pos, end - pos)));
+                }
+            } else {
+                add_xml_path(tag->attribute("Id"), tag->attribute("Name"), tag->attribute("ObjectPath"));
+            }
+        }
+        if (!tag->empty) {
+            open.push_back(std::move(*tag));
+        }
+    }
+}
 
 std::vector<InfoBank> read_info_banks(const std::filesystem::path& file) {
     const auto text = detail::read_text(file);

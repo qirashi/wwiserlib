@@ -244,6 +244,75 @@ TEST_CASE("companion files: all by default, JSON over XML, SoundbanksInfo only w
     CHECK(reports.names_found({true, true}) == Found{"Play_Own_Json"});
 }
 
+TEST_CASE("PluginInfo companion files keep plugin IDs separate") {
+    const ReportFolder reports;
+    std::ofstream(reports.folder / "PluginInfo.json") << R"({
+        "PluginInfo":{"Plugins":[
+            {"Name":"Wwise Silence","ID":"6619138","DLL":"AkSilenceGenerator"},
+            {"Id":123,"Name":"Custom"},
+            {"ID":"123bad","Name":"Invalid"}
+        ]}})";
+    std::ofstream(reports.folder / "PluginInfo.xml") << R"(
+        <PluginInfo><Plugins>
+            <Plugin DLL="CustomDll" Name="Other" ID="123"/>
+            <Plugin ID="456" Name="A &amp; B" DLL="AB"/>
+        </Plugins></PluginInfo>)";
+    Names names;
+    names.add(123, "Object");
+    const std::vector<const Root*> banks = {reports.bank.get()};
+    names.load_for_banks(banks);
+    REQUIRE(names.plugin(6619138));
+    CHECK(names.plugin(6619138)->name == "Wwise Silence");
+    CHECK(names.plugin(6619138)->dll == "AkSilenceGenerator");
+    CHECK_FALSE(names.row(6619138));
+    REQUIRE(names.plugin(123));
+    CHECK(names.plugin(123)->name == "Custom");
+    CHECK(names.plugin(123)->dll == "CustomDll");
+    CHECK(names.row(123)->guidname == "Object");
+    REQUIRE(names.plugin(456));
+    CHECK(names.plugin(456)->name == "A & B");
+    CHECK_FALSE(names.plugin(0));
+    CHECK_FALSE(names.load_plugin_info(reports.folder / "PluginInfo.json"));
+    Names preferred;
+    preferred.load_for_banks(banks, {}, {.json_over_xml = true, .shared_only_when_needed = true});
+    CHECK(preferred.plugin(6619138));
+    CHECK(preferred.plugin(456));
+    CHECK(Names(names).plugin(123)->dll == "CustomDll");
+}
+
+TEST_CASE("Companion XML reports supply only object paths missing from JSON") {
+    const ReportFolder reports;
+    std::ofstream(reports.folder / "SoundbanksInfo.json") << R"({"SoundBanksInfo":{"SoundBanks":[{"IncludedEvents":[
+        {"Id":123,"Name":"Current"},
+        {"Id":789,"Name":"Json","ObjectPath":"\\Events\\Json"}
+    ]}]}})";
+    std::ofstream(reports.folder / "SoundbanksInfo.xml") << R"(
+        <SoundBanksInfo><SoundBanks><SoundBank Id="111"><ObjectPath>\SoundBanks\A &amp; B</ObjectPath><IncludedEvents>
+            <Event Id="123" Name="Xml" ObjectPath="\Events\Xml Folder\Current"/>
+            <Event Id="789" Name="Xml" ObjectPath="\Events\Xml"/>
+        </IncludedEvents></SoundBank></SoundBanks></SoundBanksInfo>)";
+    std::ofstream(reports.folder / "a.xml") << R"(
+        <SoundBanksInfo><SoundBanks><SoundBank><IncludedEvents>
+            <Event Id="456" ObjectPath="\Events\PerBank"/>
+        </IncludedEvents></SoundBank></SoundBanks></SoundBanksInfo>)";
+    Names names;
+    names.set_unescape_json(true);
+    const std::vector<const Root*> banks = {reports.bank.get()};
+    names.load_for_banks(banks, {}, {.json_over_xml = true});
+    CHECK_FALSE(names.load_soundbanks_xml_paths(reports.folder / "SoundbanksInfo.xml"));
+    CHECK(names.object_path(123) == R"(\Events\Xml Folder\Current)");
+    CHECK(names.object_path(456) == R"(\Events\PerBank)");
+    CHECK(names.object_path(789) == R"(\Events\Json)");
+    CHECK(names.object_path(111) == R"(\SoundBanks\A & B)");
+    CHECK_FALSE(names.row(123)->path);
+    CHECK(names.row(123)->guidname == "Current");
+    CHECK_FALSE(names.row(456));
+    Names copy(names);
+    copy.add(123, "Current", R"(\Events\Current)");
+    CHECK(copy.object_path(123) == R"(\Events\Current)");
+    CHECK(names.object_path(123) == R"(\Events\Xml Folder\Current)");
+}
+
 TEST_CASE("SoundbanksInfo.json strings as text when asked") {
     const auto path =
         write_json("wwiser_names_unescape.json",
@@ -258,4 +327,26 @@ TEST_CASE("SoundbanksInfo.json strings as text when asked") {
     CHECK(unescaped.row(12345)->guidname == "Car\\Gun \"A\" \xD0\xB6\xF0\x9F\x98\x80.wav");
     CHECK(unescaped.row(12345)->path == "SFX\\gun.wem");
     std::filesystem::remove(path);
+}
+
+TEST_CASE("JSON reports retain WAV ShortName by media and language") {
+    const ReportFolder reports;
+    const auto json = reports.folder / "SoundbanksInfo.json";
+    std::ofstream(json) << R"json({"Files":[
+        {"Id":1,"ShortName":"voices\\line.wav","Language":"English(US)","Path":"English(US)/cached.wem"},
+        {"Id":1,"ShortName":"voix/ligne.wav","Language":"French(Canada)"},
+        {"Id":1,"ShortName":"voices/line.wav","Language":"English(US)"},
+        {"Id":2,"ShortName":"fx\\hit.wav","Name":"Different Name"},
+        {"Id":3,"Name":"ignored.wav","Path":"not-a-short-name.wav"},
+        {"Id":4,"ShortName":"first.wav","Language":"SFX"},
+        {"Id":4,"ShortName":"second.wav","Language":"SFX"}
+    ]})json";
+    Names names;
+    REQUIRE(names.load_soundbanks_json(json));
+    CHECK(names.source_wav(1, "english(us)") == R"(voices\line.wav)");
+    CHECK(names.source_wav(1, "French(Canada)") == R"(voix\ligne.wav)");
+    CHECK(names.source_wav(1, "SFX").empty());
+    CHECK(names.source_wav(2, "SFX") == R"(fx\hit.wav)");
+    CHECK(names.source_wav(3, "SFX").empty());
+    CHECK(names.source_wav(4, "SFX").empty());
 }

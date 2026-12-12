@@ -294,21 +294,19 @@ void Field::append_names(Attributes& attrs) const {
     if (!names || !id) {
         return;
     }
-    const NameRow* row = names->find(*id, hash_type_);
-    if (!row) {
-        return;
+    if (const NameRow* row = names->find(*id, hash_type_)) {
+        if (row->hashname && hash_type_ != HashType::None) {
+            attrs.push_back({"hashname", *row->hashname});
+        }
+        if (row->guidname) {
+            attrs.push_back({"guidname", *row->guidname});
+        }
+        if (row->path) {
+            attrs.push_back({"path", *row->path});
+        }
     }
-    if (row->hashname && hash_type_ != HashType::None) {
-        attrs.push_back({"hashname", *row->hashname});
-    }
-    if (row->guidname) {
-        attrs.push_back({"guidname", *row->guidname});
-    }
-    if (row->path) {
-        attrs.push_back({"path", *row->path});
-    }
-    if (row->objpath) {
-        attrs.push_back({"objpath", *row->objpath});
+    if (const auto path = names->object_path(*id); !path.empty()) {
+        attrs.push_back({"objpath", std::string(path)});
     }
 }
 

@@ -1,4 +1,5 @@
 #include <wwiser/errors.h>
+#include <wwiser/fnv.h>
 #include <wwiser/names.h>
 #include <wwiser/parser.h>
 
@@ -85,6 +86,7 @@ const regex& xml_object_path() {
 // The fields of one JSON object ({...}) that name something.
 struct JsonObject {
     std::string id, name, objpath, path;
+    std::string wav, language;
 };
 
 // The JSON string whose opening quote is at text[pos], as written (escapes
@@ -105,18 +107,25 @@ std::string_view json_string(std::string_view text, std::size_t& pos) {
 
 // The fields set_json_field keeps.
 bool is_name_key(std::string_view key) noexcept {
-    return key == "Id" || key == "Name" || key == "ShortName" || key == "ObjectPath" || key == "Path";
+    return key == "Id" || key == "Name" || key == "ShortName" || key == "ObjectPath" || key == "Path" ||
+           key == "Language";
 }
 
 void set_json_field(JsonObject& object, std::string_view key, std::string value) {
     if (key == "Id") {
         object.id = std::move(value);
     } else if (key == "Name" || key == "ShortName") {  // a ShortName becomes a guidname when it doesn't hash
+        if (key == "ShortName" && value.size() > 4 &&
+            detail::iequals(std::string_view(value).substr(value.size() - 4), ".wav")) {
+            object.wav = value;
+        }
         object.name = std::move(value);
     } else if (key == "ObjectPath") {
         object.objpath = std::move(value);
     } else if (key == "Path") {
         object.path = std::move(value);
+    } else if (key == "Language") {
+        object.language = std::move(value);
     }
 }
 
@@ -309,14 +318,15 @@ bool has_bank_report(const std::filesystem::path& bank) {
 
 // ------------------------------------------------------------------ loading
 
-bool Names::load_file(const std::filesystem::path& file, TextParser parser) {
+bool Names::load_file(const std::filesystem::path& file, TextParser parser, bool paths_only) {
     // A missing file costs one check: the folder of a big
     // game holds tens of thousands of banks without companion files.
     if (!is_file(file)) {
         return false;
     }
     const std::string key = file_key(file);
-    if (loaded_files_.contains(key)) {
+    auto& loaded = paths_only ? loaded_path_reports_ : loaded_files_;
+    if (loaded.contains(key)) {
         return false;
     }
     log(LogLevel::Info, "names: loading " + path_to_utf8(file));
@@ -324,7 +334,7 @@ bool Names::load_file(const std::filesystem::path& file, TextParser parser) {
     try {
         if (const auto text = detail::read_text(file)) {
             (this->*parser)(*text);
-            if (text_hook_) {
+            if (text_hook_ && !paths_only) {
                 text_hook_(file, *text);
             }
         } else {
@@ -333,7 +343,7 @@ bool Names::load_file(const std::filesystem::path& file, TextParser parser) {
     } catch (const std::exception& e) {
         log(LogLevel::Error, std::format("names: error reading name file {}: {}", path_to_utf8(file), e.what()));
     }
-    loaded_files_.insert(key);  // even on error, to avoid re-reading a wrong file
+    loaded.insert(key);  // even on error, to avoid re-reading a wrong file
     return true;
 }
 
@@ -343,6 +353,61 @@ bool Names::load_soundbanks_xml(const std::filesystem::path& file) {
 
 bool Names::load_soundbanks_json(const std::filesystem::path& file) {
     return load_file(file, &Names::parse_json);
+}
+
+bool Names::load_plugin_info(const std::filesystem::path& file) {
+    const auto extension = detail::ascii_lower(path_to_utf8(file.extension()));
+    if (extension == ".xml") {
+        return load_file(file, &Names::parse_plugin_xml);
+    }
+    return extension == ".json" && load_file(file, &Names::parse_plugin_json);
+}
+
+bool Names::load_soundbanks_xml_paths(const std::filesystem::path& file) {
+    return load_file(file, &Names::parse_xml_paths, true);
+}
+
+void Names::add_xml_path(std::string_view id, std::string_view name, std::string_view path) {
+    path = detail::trim(path);
+    if (path.empty()) {
+        return;
+    }
+    std::uint32_t key = 0;
+    if (id.empty()) {
+        const auto lower = detail::ascii_lower(name);
+        if (fnv::is_hashable(lower)) {
+            key = fnv::hash_lower(lower);
+        }
+    } else {
+        const auto [end, error] = std::from_chars(id.data(), id.data() + id.size(), key);
+        if (error != std::errc() || end != id.data() + id.size()) {
+            return;
+        }
+    }
+    if (key != 0 && key != UINT32_MAX) {
+        xml_paths_.try_emplace(key, path);
+    }
+}
+
+std::string_view Names::object_path(std::int64_t id) const {
+    if (const NameRow* current = row(id); current && current->objpath) {
+        return *current->objpath;
+    }
+    const auto xml = xml_paths_.find(id);
+    return xml == xml_paths_.end() ? std::string_view{} : std::string_view(xml->second);
+}
+
+std::string_view Names::source_wav(std::int64_t id, std::string_view language) const {
+    const auto source = source_wavs_.find(id);
+    if (source == source_wavs_.end()) {
+        return {};
+    }
+    const auto& paths = source->second;
+    if (const auto exact = paths.find(detail::ascii_lower(language)); exact != paths.end()) {
+        return exact->second;
+    }
+    const auto neutral = paths.find("");
+    return neutral == paths.end() ? std::string_view{} : std::string_view(neutral->second);
 }
 
 bool Names::load_bank_txt(const std::filesystem::path& file) {
@@ -406,17 +471,27 @@ void Names::load_for_banks(std::span<const Root* const> banks, std::span<const s
         const auto folder = file.parent_path();
         const std::string folder_key = path_to_utf8(folder);
         const bool shared = shared_folders.contains(folder_key) && folders_read.insert(folder_key).second;
-        if (shared && wants_xml(folder / "SoundbanksInfo.xml", companions)) {
-            load_soundbanks_xml(folder / "SoundbanksInfo.xml");
+        const auto shared_xml = folder / "SoundbanksInfo.xml";
+        const auto bank_xml = sibling(file, ".xml");
+        const bool full_shared_xml = shared && wants_xml(shared_xml, companions);
+        const bool full_bank_xml = wants_xml(bank_xml, companions);
+        if (full_shared_xml) {
+            load_soundbanks_xml(shared_xml);
         }
-        if (wants_xml(sibling(file, ".xml"), companions)) {
-            load_soundbanks_xml(sibling(file, ".xml"));
+        if (full_bank_xml) {
+            load_soundbanks_xml(bank_xml);
         }
         load_bank_txt(sibling(file, ".txt"));
         if (shared) {
             load_soundbanks_json(folder / "SoundbanksInfo.json");
         }
         load_soundbanks_json(sibling(file, ".json"));
+        if (!full_bank_xml) {
+            load_soundbanks_xml_paths(bank_xml);
+        }
+        if (shared && !full_shared_xml) {
+            load_soundbanks_xml_paths(shared_xml);
+        }
     }
 
     // banks may store some extra hashname strings
@@ -428,6 +503,12 @@ void Names::load_for_banks(std::span<const Root* const> banks, std::span<const s
 
     // generic lists last; parent folders help with localized banks
     const auto folders = unique_folders(files);
+    for (const auto& folder : folders) {
+        for (const auto& dir : {folder, folder.parent_path()}) {
+            load_plugin_info(dir / "PluginInfo.json");
+            load_plugin_info(dir / "PluginInfo.xml");
+        }
+    }
     for (const auto& folder : folders) {
         load_list(folder / "wwnames.txt");
         load_list(folder / ".." / "wwnames.txt");
@@ -511,7 +592,20 @@ void Names::parse_json(std::string_view text) {
         if (object.id.empty()) {
             add(std::nullopt, object.name, object.objpath, object.path, OnRepeat::NoCaps);
         } else {
-            add_text_id(object.id, object.name, object.objpath, object.path);
+            const auto id = parse_id(object.id);
+            add(id, object.name, object.objpath, object.path, OnRepeat::NoCaps);
+            if (!object.wav.empty() && id > 0 && id < UINT32_MAX) {
+                auto wav = unescape_json_ ? object.wav : detail::json_unescape(object.wav);
+                auto language = unescape_json_ ? object.language : detail::json_unescape(object.language);
+                std::ranges::replace(wav, '/', '\\');
+                auto& paths = source_wavs_[id];
+                // Multiple reports for the same source may disagree. Use a
+                // generated filename if they supply different original paths.
+                const auto [it, inserted] = paths.try_emplace(detail::ascii_lower(language), std::move(wav));
+                if (!inserted && !detail::iequals(it->second, wav)) {
+                    it->second.clear();
+                }
+            }
         }
     };
     JsonObjects objects(unescape_json_);

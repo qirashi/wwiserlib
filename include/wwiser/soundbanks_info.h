@@ -52,12 +52,24 @@ struct InfoDuration {
     std::optional<double> max;
 };
 
+struct InfoStreamedFile {
+    std::uint32_t id = 0;
+    std::string language;
+};
+
+struct InfoStreamedFiles {
+    std::vector<InfoStreamedFile> files;
+    // Some reports declare only whether an event uses external media.
+    std::optional<bool> present;
+};
+
 struct InfoEvent {
     std::uint32_t id = 0;  // FNV-1 of the name when the report has no Id
     std::string name;
     std::string default_switch;            // DefaultSwitchValue of `switches`
     std::vector<InfoSwitchNode> switches;  // SwitchContainers
     std::optional<InfoDuration> duration;  // DurationType, DurationMin, DurationMax (Wwise 2015+)
+    std::optional<InfoStreamedFiles> streamed;  // ReferencedStreamedFiles
 };
 
 struct InfoBank {

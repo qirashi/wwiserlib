@@ -45,12 +45,18 @@ enum class OnRepeat : std::uint8_t {
     Ignore,      // keep the row as is
 };
 
+// Plugin class IDs are not object IDs or name hashes.
+struct PluginInfo {
+    std::uint32_t id = 0;
+    std::string name;
+    std::string dll;
+};
+
 // Which companion files load_for_banks reads. The defaults read all of
 // them; a big game's SoundbanksInfo is hundreds of MB.
 struct CompanionFiles {
-    // The .json of a report names what its .xml names and reads faster: the
-    // .xml (SoundbanksInfo.xml, <bank>.xml) is skipped when the .json is there.
-    // Its file paths keep the JSON escapes unless Names::set_unescape_json.
+    // When both formats exist, get names from JSON and use XML to fill
+    // missing object paths. JSON keeps escapes unless set_unescape_json.
     bool json_over_xml = false;
     // SoundbanksInfo of a folder is skipped when each bank of that folder
     // has a report of its own (<bank>.json, .xml or .txt).
@@ -79,6 +85,13 @@ public:
     // already loaded; read errors are logged.
     bool load_soundbanks_xml(const std::filesystem::path& file);   // SoundbanksInfo.xml, <bank>.xml
     bool load_soundbanks_json(const std::filesystem::path& file);  // SoundbanksInfo.json, <bank>.json
+    bool load_plugin_info(const std::filesystem::path& file);
+    const PluginInfo* plugin(std::uint32_t id) const;
+    // Reads only the ObjectPath values of a companion XML report.
+    bool load_soundbanks_xml_paths(const std::filesystem::path& file);
+    std::string_view object_path(std::int64_t id) const;
+    // WAV ShortName from JSON, including any source folders.
+    std::string_view source_wav(std::int64_t id, std::string_view language) const;
     bool load_bank_txt(const std::filesystem::path& file);         // <bank>.txt
     bool load_ids_header(const std::filesystem::path& file);       // Wwise_IDs.h
     bool load_list(const std::filesystem::path& file);             // wwnames.txt
@@ -104,6 +117,7 @@ public:
     // Exact row, without fuzzy search.
     const NameRow* row(std::int64_t id) const;
     std::size_t size() const noexcept { return rows_.size(); }
+    const std::unordered_map<std::int64_t, NameRow>& rows() const noexcept { return rows_; }
 
     // "#@no-fuzzy" in wwnames.txt; also settable directly.
     void set_fuzzy(bool enabled) noexcept { fuzzy_ = enabled; }
@@ -121,9 +135,14 @@ public:
 private:
     using TextParser = void (Names::*)(std::string_view text);  // the whole file, line by line
 
-    bool load_file(const std::filesystem::path& file, TextParser parser);
+    bool load_file(const std::filesystem::path& file, TextParser parser, bool paths_only = false);
     void parse_xml(std::string_view text);
     void parse_json(std::string_view text);
+    void parse_plugin_json(std::string_view text);
+    void parse_plugin_xml(std::string_view text);
+    void add_plugins(std::vector<PluginInfo> plugins);
+    void parse_xml_paths(std::string_view text);
+    void add_xml_path(std::string_view id, std::string_view name, std::string_view path);
     void parse_txt(std::string_view text);
     void parse_header(std::string_view text);
     void parse_list(std::string_view text);
@@ -137,6 +156,10 @@ private:
     Logger logger_;
     std::shared_ptr<const NameDb> database_;
     std::unordered_map<std::int64_t, NameRow> rows_;
+    std::unordered_map<std::uint32_t, PluginInfo> plugins_;
+    std::unordered_map<std::int64_t, std::string> xml_paths_;
+    std::unordered_map<std::int64_t, std::unordered_map<std::string, std::string>> source_wavs_;
+    std::unordered_set<std::string> loaded_path_reports_;
     std::unordered_map<std::int64_t, std::int64_t> fuzzy_ids_;  // by id & 0xFFFFFF00, latest hashname
     std::unordered_set<std::string> loaded_files_;
     bool fuzzy_ = true;
