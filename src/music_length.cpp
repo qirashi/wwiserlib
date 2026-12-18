@@ -122,7 +122,7 @@ void add_edit(std::vector<FieldEdit>& edits, const Node& node, std::string_view 
     const Field* field = direct_field(node, name);
     const auto old = field ? as_number(field->value()) : std::nullopt;
     if (old && *old != value) {
-        edits.push_back({field, value});
+        edits.emplace_back(field, value);
     }
 }
 

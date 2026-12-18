@@ -20,7 +20,7 @@ class Reader;
 
 struct ParseOptions {
     // Key for banks with an encrypted header (World of Tanks).
-    std::optional<std::vector<std::uint8_t>> xorpad;
+    std::optional<std::vector<std::uint8_t>> xorpad{};
     bool search_xorpad = true;  // without a key, look for xorpad.bin next to the bank
 };
 
