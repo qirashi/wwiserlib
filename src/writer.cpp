@@ -1,6 +1,7 @@
 #include "encode.h"
 #include "layout.h"
 #include "pieces.h"
+#include "tree_access.h"
 
 #include <wwiser/errors.h>
 #include <wwiser/parser.h>
@@ -66,8 +67,8 @@ void collect_size_fields(const Node& node, std::vector<const Field*>& sizes) {
 // the size fields.
 class BankWriter {
 public:
-    BankWriter(const Root& bank, const Node& scope)
-        : bank_(bank), scope_(scope), source_(bank.reader()), big_endian_(bank.big_endian()) {
+    BankWriter(const Root& bank, const Node& scope, const Field* omit_gap = nullptr)
+        : bank_(bank), scope_(scope), source_(bank.reader()), big_endian_(bank.big_endian()), omit_gap_(omit_gap) {
         if (&scope == &bank) {
             xorpad_ = bank.reader().xorpad();
             end_ = source_.size();
@@ -85,12 +86,12 @@ public:
     }
 
     std::vector<std::uint8_t> write() {
-        out_.reserve(end_ - cursor_);
+        out_.reserve(end_ - cursor_ - (omit_gap_ ? omit_gap_->size() : 0));
         for_each_step([this](const Step& step) {
             copy_source_to(step.offset);
-            const auto start = out_.size();
+            const auto start = logical_size();
             write_step(step);
-            add_segment({step.offset, cursor_, start, out_.size(), step.insertion});
+            add_segment({step.offset, cursor_, start, logical_size(), step.insertion});
             return true;
         });
         copy_source_to(end_);
@@ -102,6 +103,8 @@ public:
         }
         return std::move(out_);
     }
+
+    std::optional<std::size_t> omitted_offset() const noexcept { return omitted_offset_; }
 
     // Output size of everything before the first step `stop` accepts.
     template <class Stop>
@@ -193,36 +196,40 @@ private:
         }
         const auto& field = static_cast<const Field&>(node);
         if (field.is_size()) {
-            size_positions_[&field] = out_.size();
+            size_positions_[&field] = {out_.size(), logical_size()};
         }
         write_field(field);
     }
 
     void write_field(const Field& field) {
-        const auto start = out_.size();
+        const auto start = logical_size();
         if (field.type() == FieldType::Gap) {
             if (field.edited_bytes()) {
                 const auto bytes = field.bytes();
                 out_.insert(out_.end(), bytes.begin(), bytes.end());
+            } else if (&field == omit_gap_) {
+                omitted_offset_ = out_.size();
+                omitted_ += field.size();
             } else {
                 append_source(field.offset(), field.size());  // also bytes kept on disk
             }
             return;
         }
+        const auto physical_start = out_.size();
         detail::append_value(out_, field.type(), field.value(), big_endian_);
-        apply_xorpad(field.type(), start);
-        if (field.type() == FieldType::Str && field.size() > out_.size() - start) {
-            out_.resize(start + field.size(), 0);  // the null the reader dropped
+        apply_xorpad(field.type(), physical_start, start);
+        if (field.type() == FieldType::Str && field.size() > logical_size() - start) {
+            out_.resize(physical_start + field.size(), 0);  // the null the reader dropped
         }
     }
 
     // The xorpad over the bytes written from `start`, like the reader applies it.
-    void apply_xorpad(FieldType type, std::size_t start) {
-        if (start >= xorpad_.size() || !detail::uses_xorpad(type)) {
+    void apply_xorpad(FieldType type, std::size_t physical_start, std::size_t logical_start) {
+        if (logical_start >= xorpad_.size() || !detail::uses_xorpad(type)) {
             return;
         }
-        for (std::size_t i = start; i < out_.size() && i < xorpad_.size(); ++i) {
-            out_[i] ^= xorpad_[i];
+        for (std::size_t i = 0; i < out_.size() - physical_start && logical_start + i < xorpad_.size(); ++i) {
+            out_[physical_start + i] ^= xorpad_[logical_start + i];
         }
     }
 
@@ -244,7 +251,7 @@ private:
     }
 
     void write_insertion(const Insertion& insertion) {
-        if (out_.size() < xorpad_.size()) {
+        if (logical_size() < xorpad_.size()) {
             throw Error(std::format("can't insert {} into the encrypted part of the bank", insertion.label));
         }
         out_.insert(out_.end(), insertion.bytes.begin(), insertion.bytes.end());
@@ -270,12 +277,12 @@ private:
         }
         const auto position = size_positions_.at(&field);
         const auto end = object_end(*owner);
-        const auto size = static_cast<std::int64_t>(end - position - field.size());
-        const auto bytes = encoded(field.type(), detail::normalize_value(field.type(), size), position);
+        const auto size = static_cast<std::int64_t>(end - position.logical - field.size());
+        const auto bytes = encoded(field.type(), detail::normalize_value(field.type(), size), position.logical);
         if (bytes.size() != field.size()) {
             throw Error(std::format("size field {} can't be patched", field.name()));
         }
-        std::ranges::copy(bytes, out_.begin() + static_cast<std::ptrdiff_t>(position));
+        std::ranges::copy(bytes, out_.begin() + static_cast<std::ptrdiff_t>(position.physical));
     }
 
     // Output end of an object: where its bound went, plus what was inserted
@@ -326,24 +333,33 @@ private:
             throw Error(std::format("{} is not stored in one piece", scope_.name()));
         }
         stats_.uncovered_bytes += end - cursor_;
-        const auto start = out_.size();
+        const auto start = logical_size();
         append_source(cursor_, end - cursor_);
-        add_segment({cursor_, end, start, out_.size()});
+        add_segment({cursor_, end, start, logical_size()});
         cursor_ = end;
     }
 
+    std::size_t logical_size() const noexcept { return out_.size() + omitted_; }
     void append_source(std::size_t offset, std::size_t size) { source_.append_to(out_, offset, size); }
+
+    struct SizePos {
+        std::size_t physical = 0;
+        std::size_t logical = 0;
+    };
 
     const Root& bank_;
     const Node& scope_;
     const Reader& source_;
     std::span<const std::uint8_t> xorpad_;
     bool big_endian_;
+    const Field* omit_gap_ = nullptr;
+    std::size_t omitted_ = 0;
+    std::optional<std::size_t> omitted_offset_;
     std::size_t cursor_ = 0;  // original bytes up to here are written
     std::size_t end_ = 0;
     std::vector<std::uint8_t> out_;
     std::vector<Segment> segments_;
-    std::unordered_map<const Field*, std::size_t> size_positions_;
+    std::unordered_map<const Field*, SizePos> size_positions_;
     WriteStats stats_;
 };
 
@@ -377,6 +393,23 @@ std::size_t written_offset(const Root& bank, const Node* node, const Insertion* 
     return BankWriter(bank, bank).size_before([&](const Step& step) {
         return insertion ? step.insertion == insertion : step.kind == Step::Kind::Node && is_within(step.node, *node);
     });
+}
+
+std::unique_ptr<Reader> write_bank_reader(const Root& bank) {
+    const auto& disk = bank.reader().disk();
+    const Field* payload = detail::media_chunks(bank).payload;
+    if (disk && payload && !payload->edited_bytes() && payload->offset() == disk->offset &&
+        payload->size() == disk->size) {
+        BankWriter writer(bank, bank, payload);
+        auto bytes = writer.write();
+        if (const auto offset = writer.omitted_offset()) {
+            auto moved = *disk;
+            moved.offset = *offset;
+            return std::make_unique<Reader>(std::move(bytes), std::move(moved));
+        }
+        return std::make_unique<Reader>(std::move(bytes));
+    }
+    return std::make_unique<Reader>(write_bank(bank));
 }
 
 }  // namespace detail

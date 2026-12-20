@@ -377,13 +377,12 @@ void Field::set_value(FieldValue value) {
         throw Error(std::format("string {} must keep its size", name()));
     }
     store(std::move(value));
-    if ((flags_ & kPartSource) != 0) {
-        root().part_sources_.erase(this);  // the parts are this value's now
-        flags_ &= static_cast<std::uint8_t>(~kPartSource);
-    }
 }
 
 void Field::set_part(std::size_t index, std::int64_t value) {
+    if ((flags_ & kPartSource) != 0) {
+        throw Error(std::format("parts of {} are read from another field", name()));
+    }
     const FieldPart& part = parts()[index];
     if ((value & ~part.mask) != 0) {
         throw Error(std::format("{} doesn't fit part {} of {}", value, part.name, name()));

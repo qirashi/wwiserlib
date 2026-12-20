@@ -3,12 +3,18 @@
 #include <wwiser/parser.h>
 
 #include <algorithm>
+#include <atomic>
 #include <format>
 #include <fstream>
 #include <iterator>
 #include <string_view>
 #include <tuple>
 #include <utility>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace wwiser {
 namespace {
@@ -163,6 +169,23 @@ void read_at(std::ifstream& stream, const std::filesystem::path& file, std::uint
 bool same_file(const std::filesystem::path& a, const std::filesystem::path& b) {
     std::error_code error;
     return std::filesystem::equivalent(a, b, error);
+}
+
+std::filesystem::path unique_temp_path(const std::filesystem::path& file) {
+    static std::atomic<std::uint64_t> counter{0};
+#ifdef _WIN32
+    const auto pid = static_cast<std::uint64_t>(_getpid());
+#else
+    const auto pid = static_cast<std::uint64_t>(getpid());
+#endif
+    for (;;) {
+        auto candidate = file;
+        candidate += std::format(".{}.{}.tmp", pid, ++counter);
+        std::error_code error;
+        if (!std::filesystem::exists(candidate, error)) {
+            return candidate;
+        }
+    }
 }
 
 }  // namespace
@@ -584,31 +607,61 @@ std::vector<std::uint8_t> Package::write() const {
     return out;
 }
 
-void Package::save(const std::filesystem::path& file) {
+void Package::load_from_disk() {
+    if (in_memory()) {
+        return;
+    }
+    check_source();
+    data_ = read_file(source_);
+    source_.clear();
+    source_time_ = {};
+}
+
+void Package::write_to(const std::filesystem::path& file) const {
     std::vector<Piece> pieces;
     const auto header = plan(pieces);
-    auto temp = file;
-    temp += ".tmp";
+    std::ofstream stream(file, std::ios::binary | std::ios::trunc);
+    if (!stream) {
+        throw Error(std::format("can't create {}", path_to_utf8(file)));
+    }
+    write_pieces(header, pieces, [&stream](std::span<const std::uint8_t> bytes) {
+        stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    });
+    stream.close();
+    if (!stream) {
+        throw Error(std::format("can't write {}", path_to_utf8(file)));
+    }
+}
+
+void Package::commit_temp(const std::filesystem::path& temp, const std::filesystem::path& file) {
+    Package reloaded = open(temp);
+    std::filesystem::rename(temp, file);
+    reloaded.source_ = file;
+    std::error_code error;
+    if (const auto time = std::filesystem::last_write_time(file, error); !error) {
+        reloaded.source_time_ = time;
+    }
+    *this = std::move(reloaded);
+}
+
+void Package::save(const std::filesystem::path& file) {
+    const auto temp = unique_temp_path(file);
+    bool renamed = false;
     try {
-        std::ofstream stream(temp, std::ios::binary | std::ios::trunc);
-        if (!stream) {
-            throw Error(std::format("can't create {}", path_to_utf8(temp)));
-        }
-        write_pieces(header, pieces, [&stream](std::span<const std::uint8_t> bytes) {
-            stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        });
-        stream.close();
-        if (!stream) {
-            throw Error(std::format("can't write {}", path_to_utf8(temp)));
-        }
+        write_to(temp);
         const bool own_file = !in_memory() && same_file(file, source_);
-        std::filesystem::rename(temp, file);
         if (own_file) {
-            *this = open(file);
+            commit_temp(temp, file);
+            renamed = true;
+        } else {
+            std::filesystem::rename(temp, file);
+            renamed = true;
         }
     } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove(temp, ignored);
+        if (!renamed) {
+            std::error_code ignored;
+            std::filesystem::remove(temp, ignored);
+        }
         throw;
     }
 }

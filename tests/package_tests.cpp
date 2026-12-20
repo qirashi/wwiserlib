@@ -189,6 +189,47 @@ TEST_CASE("opened packages read their entries from the file") {
     fs::remove(copy);
 }
 
+TEST_CASE("package load_from_disk and write_to keep edits and aliases valid") {
+    namespace fs = std::filesystem;
+    const fs::path file = fs::temp_directory_path() / "wwiser_package_alias.pck";
+    const fs::path temp = fs::temp_directory_path() / "wwiser_package_alias.staged.tmp";
+    const auto data = package_le().data();
+    write_test_file(file, data);
+
+    auto first = Package::open(file);
+    auto second = Package::open(file);
+    CHECK_FALSE(first.source().empty());
+    REQUIRE(first.replace(PackageTable::Sounds, 222, {'R', 'I', 'F', 'F', '!'}));
+
+    // Preloading the second handle lets the first overwrite the file safely.
+    second.load_from_disk();
+    CHECK(second.source().empty());
+    CHECK_FALSE(second.edited());
+
+    first.write_to(temp);
+    first.commit_temp(temp, file);
+    CHECK_FALSE(first.edited());
+    CHECK_FALSE(fs::exists(temp));
+    CHECK(text_of(first.bytes(*first.find(PackageTable::Sounds, 222))) == "RIFF!");
+    CHECK(text_of(second.bytes(*second.find(PackageTable::Sounds, 222))).size() == 4);
+
+    // Preloading preserves edits when overwriting its own source file without reloading.
+    REQUIRE(first.replace(PackageTable::Sounds, 222, {'W', 'A', 'V', 'E', '1', '2'}));
+    first.load_from_disk();
+    CHECK(first.edited());
+    CHECK(first.source().empty());
+    first.save(file);
+    CHECK(first.edited());
+    CHECK(text_of(first.bytes(*first.find(PackageTable::Sounds, 222))) == "WAVE12");
+
+    // No stray .tmp files left next to `file`.
+    for (const auto& entry : fs::directory_iterator(file.parent_path())) {
+        const auto name = entry.path().filename().string();
+        CHECK_FALSE((name.starts_with("wwiser_package_alias.pck.") && entry.path().extension() == ".tmp"));
+    }
+    fs::remove(file);
+}
+
 TEST_CASE("package extraction writes every entry") {
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / "wwiser_package_test";

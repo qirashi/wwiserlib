@@ -180,6 +180,7 @@ public:
     std::span<const FieldPart> parts() const noexcept;
     std::int64_t part_value(std::size_t index) const;
     std::optional<std::size_t> find_part(std::string_view name) const noexcept;
+    bool parts_from_other() const noexcept { return (flags_ & kPartSource) != 0; }
 
     // Editing. The new value is written by write_bank(); sizes of the parents
     // are recomputed there. set_value() rejects gaps and values that don't

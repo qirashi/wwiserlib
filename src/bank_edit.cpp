@@ -271,32 +271,14 @@ void insert_props(Root& bank, List& props, const PropLayout& layout, std::vector
     }
 }
 
-// The DATA payload of `bank` kept on disk, if it wasn't edited: where it
-// lies in the bank written.
-std::optional<DiskBytes> written_payload(const Root& bank) {
-    const auto& disk = bank.reader().disk();
-    const Field* payload = detail::media_chunks(bank).payload;
-    if (!disk || !payload || payload->edited_bytes() || payload->offset() != disk->offset ||
-        payload->size() != disk->size) {
-        return std::nullopt;
-    }
-    auto moved = *disk;
-    moved.offset = detail::written_offset(bank, payload, nullptr);
-    return moved;
-}
-
 }  // namespace
 
 BankImage::BankImage(const Root& bank)
-    : bytes_(std::make_unique<Reader>(write_bank(bank))),
+    : bytes_(detail::write_bank_reader(bank)),
       filename_(bank.filename()),
       path_(bank.path()),
       xorpad_(bank.reader().xorpad().begin(), bank.reader().xorpad().end()),
-      names_(bank.shared_names()) {
-    if (auto payload = written_payload(bank)) {
-        bytes_->keep_on_disk(std::move(*payload));
-    }
-}
+      names_(bank.shared_names()) {}
 
 BankImage::~BankImage() = default;
 

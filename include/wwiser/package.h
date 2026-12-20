@@ -58,6 +58,9 @@ public:
 
     std::uint32_t version() const noexcept { return version_; }
     bool big_endian() const noexcept { return big_endian_; }
+    const std::filesystem::path& source() const noexcept { return source_; }
+    // Reads the whole file into memory so its file on disk can be replaced.
+    void load_from_disk();
 
     // All tables in file order: banks, sounds, externals.
     const std::vector<PackageEntry>& entries() const noexcept { return entries_; }
@@ -94,6 +97,11 @@ public:
     // The edited package. Throws Error if an entry doesn't fit the 32-bit
     // fields of the tables.
     std::vector<std::uint8_t> write() const;
+    // Writes the package to `file` without changing this package.
+    void write_to(const std::filesystem::path& file) const;
+    // Replaces `file` with a staged file written by write_to() and reloads this
+    // package from it (parsing the staged file before replacing `file`).
+    void commit_temp(const std::filesystem::path& temp, const std::filesystem::path& file);
     // Writes a temporary file next to `file`, then puts it in place of
     // `file`. Saved over the file it was opened from, the package reads that
     // file again: the saved data is its original, nothing is edited.

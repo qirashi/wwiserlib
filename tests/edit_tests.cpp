@@ -2,6 +2,8 @@
 #include "testdata_files.h"
 #include "tree_helpers.h"
 
+#include <filesystem>
+#include <fstream>
 #include <span>
 #include <string_view>
 
@@ -193,4 +195,49 @@ TEST_CASE("a field outside HIRC objects is checked in the whole bank") {
 
     count.set_value(std::int64_t{3});
     CHECK_FALSE(same_layout(*before, *parse_part_again(count)));
+}
+
+TEST_CASE("set_part rejects parts read from another field") {
+    auto root = parse(event_to_media_bank());
+    Object& sound = *find_hirc_object(*root, 4004);
+    Field& field = *find_field(sound, "StreamType");
+    const auto original = field.int_value();
+    field.bit("bOtherFlag", 0x05, 0).bit("bOtherMode", 0x05, 2);
+    REQUIRE(field.parts_from_other());
+    REQUIRE(field.part_value(0) == 1);
+    REQUIRE(field.part_value(1) == 1);
+
+    CHECK_THROWS_AS(field.set_part(0, 0), Error);
+    CHECK(field.int_value() == original);
+    CHECK(field.part_value(0) == 1);
+    CHECK(field.part_value(1) == 1);
+
+    field.set_value(original);
+    CHECK(field.parts_from_other());
+    CHECK(field.part_value(0) == 1);
+    CHECK(field.part_value(1) == 1);
+}
+
+TEST_CASE("BankImage keeps unedited disk-backed DATA payload on disk") {
+    const auto file = std::filesystem::temp_directory_path() / "wwiser_bank_image_disk.bnk";
+    const auto bytes = event_to_media_bank().data();
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    auto root = parse_bank_file(file);
+    REQUIRE(root->reader().disk().has_value());
+    const auto payload_size = root->reader().disk()->size;
+    REQUIRE(payload_size > 0);
+
+    // Edit a field outside DATA to verify both pre-DATA and post-DATA sizes patch correctly.
+    Field& parent = *find_field(*find_hirc_object(*root, 4004), "DirectParentID");
+    parent.set_value(std::int64_t{7007});
+
+    const BankImage image(*root);
+    REQUIRE(image.disk().has_value());
+    CHECK(image.memory_size() < root->reader().size());
+    CHECK(write_bank(*image.parse()) == write_bank(*root));
+
+    std::filesystem::remove(file);
 }
