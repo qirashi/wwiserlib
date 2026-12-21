@@ -1,10 +1,13 @@
 // Parsing a part of a bank again and comparing layouts, to check edits.
 
+#include "layout.h"
 #include "parser/chunks.h"
 
 #include <wwiser/bank_edit.h>
+#include <wwiser/parser.h>
 #include <wwiser/writer.h>
 
+#include <algorithm>
 #include <optional>
 #include <vector>
 
@@ -26,9 +29,9 @@ const Object* hirc_item_of(const Node& node) {
     return nullptr;
 }
 
-std::unique_ptr<Root> parse_item_alone(const Object& item) {
+std::unique_ptr<Root> parse_item_alone(const Object& item, const Field* unpatched) {
     const Root& bank = item.root();
-    auto reader = std::make_unique<Reader>(node_bytes(item));
+    auto reader = std::make_unique<Reader>(detail::node_bytes_for_check(item, unpatched));
     reader->set_big_endian(bank.big_endian());
     auto root = std::make_unique<Root>(std::move(reader), bank.filename(), bank.path());
     root->set_version(bank.version());
@@ -39,6 +42,10 @@ std::unique_ptr<Root> parse_item_alone(const Object& item) {
     }
     detail::process_hirc_item(root->node(item.name()));
     return root;
+}
+
+bool same_part(const FieldPart& a, const FieldPart& b) noexcept {
+    return a.name == b.name && a.type == b.type && a.shift == b.shift && a.mask == b.mask;
 }
 
 void flatten(const Node& node, std::vector<const Node*>& out) {
@@ -79,8 +86,13 @@ bool same_node(const Node& a, std::size_t a_start, const Node& b, std::size_t b_
     if (a.kind() != b.kind() || a.name() != b.name()) {
         return false;
     }
-    if (a.kind() == NodeKind::Field && static_cast<const Field&>(a).type() != static_cast<const Field&>(b).type()) {
-        return false;
+    if (a.kind() == NodeKind::Field) {
+        const auto& fa = static_cast<const Field&>(a);
+        const auto& fb = static_cast<const Field&>(b);
+        if (fa.type() != fb.type() || fa.parts_from_other() != fb.parts_from_other() ||
+            !std::ranges::equal(fa.parts(), fb.parts(), same_part)) {
+            return false;
+        }
     }
     const auto a_extent = extent_of(a);
     const auto b_extent = extent_of(b);
@@ -93,8 +105,22 @@ bool same_node(const Node& a, std::size_t a_start, const Node& b, std::size_t b_
 }  // namespace
 
 std::unique_ptr<Root> parse_part_again(const Node& node) {
+    const Field* unpatched = node.kind() == NodeKind::Field && static_cast<const Field&>(node).is_size()
+                                 ? static_cast<const Field*>(&node)
+                                 : nullptr;
     if (const Object* item = hirc_item_of(node)) {
-        return parse_item_alone(*item);
+        return parse_item_alone(*item, unpatched);
+    }
+    if (unpatched) {
+        const Root& bank = node.root();
+        ParseOptions options;
+        const auto xorpad = bank.reader().xorpad();
+        if (!xorpad.empty()) {
+            options.xorpad.emplace(xorpad.begin(), xorpad.end());
+        }
+        auto root = parse_reader(detail::write_bank_reader(bank, unpatched), bank.filename(), bank.path(), options);
+        root->set_names(bank.shared_names());
+        return root;
     }
     return BankImage(node.root()).parse();
 }

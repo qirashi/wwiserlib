@@ -51,7 +51,7 @@ public:
     // The same bank bytes as `other`; bytes both keep in the same place on
     // disk aren't read.
     bool same_bytes(const BankImage& other) const;
-    const std::optional<DiskBytes>& disk() const noexcept;
+    std::optional<DiskBytes> disk() const;
     void load_from_disk();
 
 private:

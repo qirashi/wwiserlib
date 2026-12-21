@@ -26,7 +26,9 @@ public:
             return memory;
         }
         if (size > kMaxBlock / 4) {
-            return blocks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(size)).get();
+            std::size_t capacity = size + alignment;
+            void* memory = blocks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(capacity)).get();
+            return std::align(alignment, size, memory, capacity);
         }
         const std::size_t block = std::max(block_size_, size + alignment);
         next_ = blocks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(block)).get();
@@ -900,6 +902,7 @@ void Root::remove_node(Node& node) {
 
     auto& parent = static_cast<Branch&>(*node.parent());
     parent.erase_child(node);  // its memory stays in the arena until the bank is closed
+    node.parent_ = nullptr;
 
     if (parent.kind() == NodeKind::List) {
         auto& list = static_cast<List&>(parent);

@@ -13,6 +13,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -110,6 +111,7 @@ protected:
     // one, so they hold nothing that needs a destructor.
     template <class T, class... Args>
     T& emplace_child(Args&&... args) {
+        static_assert(std::is_trivially_destructible_v<T>, "arena nodes are never destroyed individually");
         T* child = new (allocate(sizeof(T), alignof(T))) T(this, std::forward<Args>(args)...);
         push_child(child);
         return *child;

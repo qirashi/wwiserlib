@@ -55,8 +55,8 @@ public:
     void seek(std::size_t offset);
     void skip(std::int64_t bytes);
     std::size_t position() const noexcept { return position_; }
-    std::size_t size() const noexcept { return data_.size() + (disk_ ? disk_->size : 0); }
-    bool eof() const noexcept { return position_ >= size(); }
+    std::size_t size() const;
+    bool eof() const noexcept { return position_ >= total_size(); }
 
     // Picks endianness by comparing both readings of a size-like value.
     void guess_endian32(std::size_t offset);
@@ -75,8 +75,11 @@ public:
     std::vector<std::uint8_t> read(std::size_t offset, std::size_t size) const;
     void append_to(std::vector<std::uint8_t>& out, std::size_t offset, std::size_t size) const;
 
-    const std::optional<DiskBytes>& disk() const noexcept { return disk_; }
-    std::size_t memory_size() const noexcept { return data_.size(); }  // the bytes not on disk
+    std::optional<DiskBytes> disk() const;
+    std::size_t memory_size() const;  // the bytes not on disk
+    // True when both readers represent the same bank bytes; bytes kept in the
+    // same place on disk are not read.
+    bool same_bytes(const Reader& other) const;
     // The same bytes, the ones on disk left there, read from the start; no xorpad.
     std::unique_ptr<Reader> copy() const;
     // Drops bytes in memory that `disk` has (the same bytes, in its file).
@@ -88,9 +91,11 @@ private:
     std::span<const std::uint8_t> take(std::size_t size);
     template <class T>
     T read_integer(bool big_endian);
+    std::size_t total_size() const noexcept { return data_.size() + (disk_ ? disk_->size : 0); }
     void check_range(std::size_t offset, std::size_t size) const;
     std::size_t memory_index(std::size_t offset) const noexcept;  // of an offset outside disk_
-    void append_from_disk(std::vector<std::uint8_t>& out, std::size_t offset, std::size_t size) const;
+    void append_from_disk(std::vector<std::uint8_t>& out, const DiskBytes& disk, std::size_t offset,
+                          std::size_t size) const;
 
     std::vector<std::uint8_t> data_;
     std::optional<DiskBytes> disk_;

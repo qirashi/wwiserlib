@@ -67,8 +67,13 @@ void collect_size_fields(const Node& node, std::vector<const Field*>& sizes) {
 // the size fields.
 class BankWriter {
 public:
-    BankWriter(const Root& bank, const Node& scope, const Field* omit_gap = nullptr)
-        : bank_(bank), scope_(scope), source_(bank.reader()), big_endian_(bank.big_endian()), omit_gap_(omit_gap) {
+    BankWriter(const Root& bank, const Node& scope, const Field* omit_gap = nullptr, const Field* skip_patch = nullptr)
+        : bank_(bank),
+          scope_(scope),
+          source_(bank.reader()),
+          big_endian_(bank.big_endian()),
+          omit_gap_(omit_gap),
+          skip_patch_(skip_patch) {
         if (&scope == &bank) {
             xorpad_ = bank.reader().xorpad();
             end_ = source_.size();
@@ -99,7 +104,9 @@ public:
         std::vector<const Field*> sizes;
         collect_size_fields(scope_, sizes);
         for (const Field* size : sizes) {
-            patch_size(*size);
+            if (size != skip_patch_) {
+                patch_size(*size);
+            }
         }
         return std::move(out_);
     }
@@ -353,6 +360,7 @@ private:
     std::span<const std::uint8_t> xorpad_;
     bool big_endian_;
     const Field* omit_gap_ = nullptr;
+    const Field* skip_patch_ = nullptr;
     std::size_t omitted_ = 0;
     std::optional<std::size_t> omitted_offset_;
     std::size_t cursor_ = 0;  // original bytes up to here are written
@@ -395,12 +403,16 @@ std::size_t written_offset(const Root& bank, const Node* node, const Insertion* 
     });
 }
 
-std::unique_ptr<Reader> write_bank_reader(const Root& bank) {
-    const auto& disk = bank.reader().disk();
+std::vector<std::uint8_t> node_bytes_for_check(const Node& node, const Field* unpatched_size) {
+    return BankWriter(node.root(), node, nullptr, unpatched_size).write();
+}
+
+std::unique_ptr<Reader> write_bank_reader(const Root& bank, const Field* unpatched_size) {
+    const auto disk = bank.reader().disk();
     const Field* payload = detail::media_chunks(bank).payload;
     if (disk && payload && !payload->edited_bytes() && payload->offset() == disk->offset &&
         payload->size() == disk->size) {
-        BankWriter writer(bank, bank, payload);
+        BankWriter writer(bank, bank, payload, unpatched_size);
         auto bytes = writer.write();
         if (const auto offset = writer.omitted_offset()) {
             auto moved = *disk;
@@ -409,7 +421,7 @@ std::unique_ptr<Reader> write_bank_reader(const Root& bank) {
         }
         return std::make_unique<Reader>(std::move(bytes));
     }
-    return std::make_unique<Reader>(write_bank(bank));
+    return std::make_unique<Reader>(BankWriter(bank, bank, nullptr, unpatched_size).write());
 }
 
 }  // namespace detail

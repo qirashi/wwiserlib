@@ -297,26 +297,10 @@ std::size_t BankImage::memory_size() const noexcept {
 }
 
 bool BankImage::same_bytes(const BankImage& other) const {
-    const Reader& a = *bytes_;
-    const Reader& b = *other.bytes_;
-    const std::size_t size = a.size();
-    if (size != b.size()) {
-        return false;
-    }
-    const auto& disk = a.disk();
-    const auto& other_disk = b.disk();
-    const bool same_disk = disk && other_disk && disk->offset == other_disk->offset && disk->size == other_disk->size &&
-                           disk->file == other_disk->file && disk->file_offset == other_disk->file_offset &&
-                           disk->file_time == other_disk->file_time;
-    if (!same_disk) {
-        return std::ranges::equal(a.read(0, size), b.read(0, size));
-    }
-    const std::size_t end = disk->offset + disk->size;
-    return std::ranges::equal(a.view(0, disk->offset), b.view(0, disk->offset)) &&
-           std::ranges::equal(a.view(end, size - end), b.view(end, size - end));
+    return bytes_->same_bytes(*other.bytes_);
 }
 
-const std::optional<DiskBytes>& BankImage::disk() const noexcept {
+std::optional<DiskBytes> BankImage::disk() const {
     return bytes_->disk();
 }
 

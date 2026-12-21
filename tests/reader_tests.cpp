@@ -1,7 +1,14 @@
+#include <wwiser/bank_edit.h>
 #include <wwiser/errors.h>
+#include <wwiser/parser.h>
 #include <wwiser/reader.h>
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <atomic>
+#include <filesystem>
+#include <fstream>
+#include <thread>
 
 using namespace wwiser;
 
@@ -42,4 +49,42 @@ TEST_CASE("reading past the end throws") {
     CHECK_THROWS_AS(reader.u32(), ReaderError);
     CHECK_THROWS_AS(reader.gap(3), ReaderError);
     CHECK_THROWS_AS(reader.skip(-1), ReaderError);
+}
+
+TEST_CASE("Reader same_bytes checks disk metadata and survives concurrent load_from_disk") {
+    const auto file = std::filesystem::temp_directory_path() / "wwiser_reader_same_bytes.bin";
+    const std::vector<std::uint8_t> content{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(content.data()), static_cast<std::streamsize>(content.size()));
+    }
+    const auto mtime = std::filesystem::last_write_time(file);
+    DiskBytes disk{4, 4, file, 4, content.size(), mtime};
+    DiskBytes diff_size = disk;
+    diff_size.file_size = content.size() + 1;
+
+    Reader a({1, 2, 3, 4, 9, 10, 11, 12}, disk);
+    Reader b({1, 2, 3, 4, 9, 10, 11, 12}, disk);
+    CHECK(a.same_bytes(b));
+
+    Reader c({1, 2, 3, 4, 9, 10, 11, 12}, diff_size);
+    CHECK_THROWS_AS(a.same_bytes(c), ReaderError);
+
+    std::atomic<bool> done{false};
+    std::atomic<bool> failed{false};
+    std::jthread reader_thread([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            if (!a.same_bytes(b)) {
+                failed.store(true, std::memory_order_relaxed);
+            }
+        }
+    });
+    a.load_from_disk();
+    done.store(true, std::memory_order_relaxed);
+    reader_thread.join();
+    CHECK_FALSE(failed.load());
+    CHECK(a.same_bytes(b));
+    CHECK_FALSE(a.disk().has_value());
+
+    std::filesystem::remove(file);
 }
