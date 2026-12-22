@@ -67,7 +67,8 @@ void collect_size_fields(const Node& node, std::vector<const Field*>& sizes) {
 // the size fields.
 class BankWriter {
 public:
-    BankWriter(const Root& bank, const Node& scope, const Field* omit_gap = nullptr, const Field* skip_patch = nullptr)
+    BankWriter(const Root& bank, const Node& scope, const Field* omit_gap = nullptr, const Field* skip_patch = nullptr,
+               std::optional<std::span<const std::uint8_t>> xorpad = std::nullopt)
         : bank_(bank),
           scope_(scope),
           source_(bank.reader()),
@@ -75,7 +76,8 @@ public:
           omit_gap_(omit_gap),
           skip_patch_(skip_patch) {
         if (&scope == &bank) {
-            xorpad_ = bank.reader().xorpad();
+            xorpad_ = xorpad.value_or(source_.xorpad());
+            rekey_ = !std::ranges::equal(xorpad_, source_.xorpad());
             end_ = source_.size();
             return;
         }
@@ -347,7 +349,30 @@ private:
     }
 
     std::size_t logical_size() const noexcept { return out_.size() + omitted_; }
-    void append_source(std::size_t offset, std::size_t size) { source_.append_to(out_, offset, size); }
+
+    void append_source(std::size_t offset, std::size_t size) {
+        const auto physical = out_.size();
+        const auto logical = logical_size();
+        source_.append_to(out_, offset, size);
+        if (rekey_) {
+            rekey(physical, logical, offset);
+        }
+    }
+
+    // Bytes copied as they were keep the key they were stored with: the
+    // header's new key goes over them in its place.
+    void rekey(std::size_t physical, std::size_t logical, std::size_t offset) {
+        const auto old_key = source_.xorpad();
+        const auto key_at = [](std::span<const std::uint8_t> key, std::size_t at) {
+            return at < key.size() ? key[at] : std::uint8_t{0};
+        };
+        for (std::size_t i = 0; physical + i < out_.size(); ++i) {
+            if (offset + i >= old_key.size() && logical + i >= xorpad_.size()) {
+                break;
+            }
+            out_[physical + i] ^= key_at(old_key, offset + i) ^ key_at(xorpad_, logical + i);
+        }
+    }
 
     struct SizePos {
         std::size_t physical = 0;
@@ -357,7 +382,8 @@ private:
     const Root& bank_;
     const Node& scope_;
     const Reader& source_;
-    std::span<const std::uint8_t> xorpad_;
+    std::span<const std::uint8_t> xorpad_;  // the key the bytes are written with
+    bool rekey_ = false;                    // another key than the one they were read with
     bool big_endian_;
     const Field* omit_gap_ = nullptr;
     const Field* skip_patch_ = nullptr;
@@ -374,7 +400,11 @@ private:
 }  // namespace
 
 std::vector<std::uint8_t> write_bank(const Root& bank, WriteStats* stats) {
-    BankWriter writer(bank, bank);
+    return write_bank(bank, WriteOptions{}, stats);
+}
+
+std::vector<std::uint8_t> write_bank(const Root& bank, const WriteOptions& options, WriteStats* stats) {
+    BankWriter writer(bank, bank, nullptr, nullptr, options.xorpad);
     auto bytes = writer.write();
     if (stats) {
         *stats = writer.stats();

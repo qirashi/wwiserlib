@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
+#include <span>
 #include <vector>
 
 // Writes a bank tree back to bytes.
@@ -25,8 +27,16 @@ struct WriteStats {
     std::size_t uncovered_bytes = 0;
 };
 
+struct WriteOptions {
+    // The header key to write with instead of the one the bank was read with
+    // (Reader::xorpad): another key encrypts or re-encrypts the header, an
+    // empty one writes it plain. Nothing keeps the bank's own key.
+    std::optional<std::span<const std::uint8_t>> xorpad;
+};
+
 // Throws Error if the tree can't be written (overlapping fields).
 std::vector<std::uint8_t> write_bank(const Root& bank, WriteStats* stats = nullptr);
+std::vector<std::uint8_t> write_bank(const Root& bank, const WriteOptions& options, WriteStats* stats = nullptr);
 void write_bank_file(const Root& bank, const std::filesystem::path& file);
 
 // Bytes of one node (a HIRC object, a list item...) with its edits, to insert
