@@ -47,6 +47,30 @@ std::int64_t parse_id(std::string_view text) {
     return value;
 }
 
+std::int64_t resolve_sync_id(std::string_view id_text, std::string_view name) {
+    if (!id_text.empty()) {
+        std::int64_t value = 0;
+        const auto [end, error] = std::from_chars(id_text.data(), id_text.data() + id_text.size(), value);
+        if (error != std::errc() || end != id_text.data() + id_text.size() || value <= 0) {
+            return 0;
+        }
+        if (!name.empty()) {
+            const std::string low = detail::ascii_lower(name);
+            if (!fnv::is_hashable(low) || fnv::hash_lower(low) != static_cast<std::uint32_t>(value)) {
+                return 0;
+            }
+        }
+        return value;
+    }
+    if (!name.empty()) {
+        const std::string low = detail::ascii_lower(name);
+        if (fnv::is_hashable(low)) {
+            return fnv::hash_lower(low);
+        }
+    }
+    return 0;
+}
+
 bool contains(std::string_view text, std::string_view part) {
     return text.find(part) != std::string_view::npos;
 }
@@ -61,6 +85,11 @@ const regex& xml_id_name() {
 // <Bus Id="12345" Name="Bus Thing 1,2"/>
 const regex& xml_id_bus_name() {
     static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .*Name="([a-zA-Z0-9_()\- ,]+)"(.* ObjectPath="(.+?)")?.+)re");
+    return pattern;
+}
+// <Thing Name="Play_Thing">
+const regex& xml_tag_name() {
+    static const regex pattern(R"re(^.*<.+ Name="([a-zA-Z0-9_]+)".*)re");
     return pattern;
 }
 // <Thing Id="12345" Language="SFX">
@@ -87,6 +116,9 @@ const regex& xml_object_path() {
 struct JsonObject {
     std::string id, name, objpath, path;
     std::string wav, language;
+    std::string array_key;
+    std::vector<std::int64_t> state_children;
+    std::vector<std::int64_t> switch_children;
 };
 
 // The JSON string whose opening quote is at text[pos], as written (escapes
@@ -142,17 +174,31 @@ public:
         while (pos < line.size()) {
             const char c = line[pos];
             if (c == '{') {
-                open_.emplace_back();
+                const std::string array_key =
+                    (!frames_.empty() && frames_.back().is_array) ? frames_.back().key : std::string{};
+                open_.emplace_back().array_key = array_key;
+                frames_.push_back({false, {}});
                 key_.clear(), ++pos;
             } else if (c == '}') {
+                if (!frames_.empty() && !frames_.back().is_array) {
+                    frames_.pop_back();
+                }
                 close(on_object);
                 ++pos;
+            } else if (c == '[') {
+                frames_.push_back({true, key_});
+                key_.clear(), ++pos;
+            } else if (c == ']') {
+                if (!frames_.empty() && frames_.back().is_array) {
+                    frames_.pop_back();
+                }
+                key_.clear(), ++pos;
             } else if (c == '"') {
                 read_string(line, pos);
             } else if (c == '-' || (c >= '0' && c <= '9')) {
                 read_number(line, pos);
             } else {
-                if (c == ',' || c == '[' || c == ']') {
+                if (c == ',') {
                     key_.clear();
                 }
                 ++pos;
@@ -177,6 +223,12 @@ private:
         }
         const JsonObject object = std::move(open_.back());
         open_.pop_back();
+        if (!open_.empty() && (object.array_key == "States" || object.array_key == "Switches")) {
+            if (const std::int64_t child_id = resolve_sync_id(object.id, object.name); child_id > 0) {
+                auto& target = object.array_key == "States" ? open_.back().state_children : open_.back().switch_children;
+                target.push_back(child_id);
+            }
+        }
         on_object(object);
     }
 
@@ -209,7 +261,13 @@ private:
         key_.clear();
     }
 
+    struct ContainerFrame {
+        bool is_array = false;
+        std::string key;
+    };
+
     std::vector<JsonObject> open_;
+    std::vector<ContainerFrame> frames_;
     std::string key_;
     bool unescape_ = false;
 };
@@ -226,9 +284,9 @@ const regex& header_constant() {
     static const regex pattern(R"re(^.+ AkUniqueID ([a-zA-Z_][a-zA-Z0-9_]*) = ([0-9]+).*)re");
     return pattern;
 }
-// "namespace THING", but not "// namespace THING"
+// "namespace THING" (indented or at column 0)
 const regex& header_namespace() {
-    static const regex pattern(R"re(^.+[^/].+ namespace ([a-zA-Z_][a-zA-Z0-9_]*).*)re");
+    static const regex pattern(R"re(^\s*namespace\s+([a-zA-Z_][a-zA-Z0-9_]*))re");
     return pattern;
 }
 // "name(thing) = id" (e.g. "8bit", "English(US)", "3D-Submix_Bus")
@@ -538,9 +596,41 @@ void Names::parse_xml(std::string_view text) {
     std::string id, name, objpath, path;
     const auto reset = [&] { id.clear(), name.clear(), objpath.clear(), path.clear(); };
     bool bus_hash = false;
+    std::optional<std::pair<std::int64_t, bool>> active_group;  // (group_id, is_state)
     Groups groups;
 
     for (const std::string_view line : detail::Lines(text)) {
+        if (contains(line, "</StateGroup>") || contains(line, "</SwitchGroup>")) {
+            active_group.reset();
+        }
+        const bool is_state_group = contains(line, "<StateGroup ");
+        const bool is_switch_group = contains(line, "<SwitchGroup ");
+        if (is_state_group || is_switch_group) {
+            std::int64_t group_id = 0;
+            if (match(xml_id_name(), line, groups)) {
+                group_id = resolve_sync_id(group(groups, 1), group(groups, 2));
+            } else if (match(xml_tag_name(), line, groups)) {
+                group_id = resolve_sync_id({}, group(groups, 1));
+            }
+            if (group_id > 0 && !contains(line, "/>")) {
+                active_group = std::pair{group_id, is_state_group};
+            } else {
+                active_group.reset();
+            }
+        } else if (active_group &&
+                   ((active_group->second && contains(line, "<State ")) ||
+                    (!active_group->second && contains(line, "<Switch ")))) {
+            std::int64_t value_id = 0;
+            if (match(xml_id_name(), line, groups)) {
+                value_id = resolve_sync_id(group(groups, 1), group(groups, 2));
+            } else if (match(xml_tag_name(), line, groups)) {
+                value_id = resolve_sync_id({}, group(groups, 1));
+            }
+            if (value_id > 0) {
+                add_group_value(active_group->first, value_id, active_group->second);
+            }
+        }
+
         bus_hash = contains(line, "<Bus ");  // aux buses follow standard rules
 
         const bool has_id = contains(line, " Id=\"");
@@ -607,6 +697,19 @@ void Names::parse_json(std::string_view text) {
                 }
             }
         }
+        if (object.array_key == "StateGroups" && !object.state_children.empty()) {
+            if (const std::int64_t group_id = resolve_sync_id(object.id, object.name); group_id > 0) {
+                for (const std::int64_t child_id : object.state_children) {
+                    add_group_value(group_id, child_id, true);
+                }
+            }
+        } else if (object.array_key == "SwitchGroups" && !object.switch_children.empty()) {
+            if (const std::int64_t group_id = resolve_sync_id(object.id, object.name); group_id > 0) {
+                for (const std::int64_t child_id : object.switch_children) {
+                    add_group_value(group_id, child_id, false);
+                }
+            }
+        }
     };
     JsonObjects objects(unescape_json_);
     for (const std::string_view line : detail::Lines(text)) {
@@ -618,12 +721,21 @@ void Names::parse_json(std::string_view text) {
 void Names::parse_txt(std::string_view text) {
     // <bank>.txt: sections like "Event", "In Memory Audio", then "\t(id)\t(name)\t...\t(path)"
     constexpr std::array<std::string_view, 3> kBusSections = {"Bus", "Audio Bus", "Auxiliary Bus"};
-    bool bus_hash = false;
+    enum class TxtSection { Other, Bus, State, Switch };
+    TxtSection section = TxtSection::Other;
     Groups groups;
 
     for (const std::string_view line : detail::Lines(text)) {
         if (!line.starts_with('\t')) {
-            bus_hash = std::ranges::any_of(kBusSections, [&](std::string_view s) { return line.starts_with(s); });
+            if (std::ranges::any_of(kBusSections, [&](std::string_view s) { return line.starts_with(s); })) {
+                section = TxtSection::Bus;
+            } else if (line.starts_with("State\t")) {
+                section = TxtSection::State;
+            } else if (line.starts_with("Switch\t")) {
+                section = TxtSection::Switch;
+            } else {
+                section = TxtSection::Other;
+            }
         }
         if (!match(txt_entry(), line, groups)) {
             continue;
@@ -637,7 +749,32 @@ void Names::parse_txt(std::string_view text) {
                 path = info;
             }
         }
-        add_text_id(group(groups, 1), group(groups, 2), objpath, path, bus_hash);
+        const std::string id_str = group(groups, 1);
+        const std::string name_str = group(groups, 2);
+        add_text_id(id_str, name_str, objpath, path, section == TxtSection::Bus);
+        if ((section == TxtSection::State || section == TxtSection::Switch) && !objpath.empty()) {
+            const char separator = objpath.starts_with("//") ? '/' : '\\';
+            std::vector<std::string_view> parts;
+            std::size_t pos = 0;
+            while (pos < objpath.size()) {
+                const std::size_t next = objpath.find(separator, pos);
+                const std::string_view part =
+                    std::string_view(objpath).substr(pos, next == std::string_view::npos ? objpath.size() - pos : next - pos);
+                if (!part.empty()) {
+                    parts.push_back(part);
+                }
+                if (next == std::string_view::npos) {
+                    break;
+                }
+                pos = next + 1;
+            }
+            if (parts.size() >= 2 && detail::iequals(parts.back(), name_str)) {
+                const std::string low = detail::ascii_lower(parts[parts.size() - 2]);
+                if (fnv::is_hashable(low)) {
+                    add_group_value(fnv::hash_lower(low), parse_id(id_str), section == TxtSection::State);
+                }
+            }
+        }
     }
 }
 
@@ -645,13 +782,53 @@ void Names::parse_header(std::string_view text) {
     // Wwise_IDs.h: "NAME = ID" constants inside namespaces. Pseudo-namespaces
     // like GROUP take the parent namespace's id, so namespaces are hashed and
     // repeated ids ignored.
+    std::vector<std::string> ns_stack;
+    std::string pending_ns;
+    const auto scan_braces = [&](std::string_view span) {
+        for (const char c : span) {
+            if (c == '{') {
+                ns_stack.push_back(std::move(pending_ns));
+                pending_ns.clear();
+            } else if (c == '}') {
+                if (!ns_stack.empty()) {
+                    ns_stack.pop_back();
+                }
+                pending_ns.clear();
+            }
+        }
+    };
     Groups groups;
     for (const std::string_view line : detail::Lines(text)) {
-        if (contains(line, " AkUniqueID ") && match(header_constant(), line, groups)) {
-            add(parse_id(group(groups, 2)), group(groups, 1), {}, {}, OnRepeat::Ignore);
-        } else if (contains(line, " namespace ") && match(header_namespace(), line, groups)) {
-            add(std::nullopt, group(groups, 1));
+        const std::size_t comment = line.find("//");
+        const std::string_view code = comment == std::string_view::npos ? line : line.substr(0, comment);
+        if (contains(code, "namespace ") && match(header_namespace(), code, groups)) {
+            pending_ns = group(groups, 1);
+            add(std::nullopt, pending_ns);
         }
+        const std::size_t const_pos = code.find(" AkUniqueID ");
+        if (const_pos == std::string_view::npos) {
+            scan_braces(code);
+            continue;
+        }
+        scan_braces(code.substr(0, const_pos));
+        if (match(header_constant(), code, groups)) {
+            const std::int64_t id = parse_id(group(groups, 2));
+            add(id, group(groups, 1), {}, {}, OnRepeat::Ignore);
+            if (ns_stack.size() >= 3) {
+                const std::string_view root = ns_stack[ns_stack.size() - 3];
+                const std::string_view grp = ns_stack[ns_stack.size() - 2];
+                const std::string_view leaf = ns_stack[ns_stack.size() - 1];
+                const bool is_state = detail::iequals(root, "STATES") && detail::iequals(leaf, "STATE");
+                const bool is_switch = detail::iequals(root, "SWITCHES") && detail::iequals(leaf, "SWITCH");
+                if (is_state || is_switch) {
+                    const std::string low = detail::ascii_lower(grp);
+                    if (fnv::is_hashable(low)) {
+                        add_group_value(fnv::hash_lower(low), id, is_state);
+                    }
+                }
+            }
+        }
+        scan_braces(code.substr(const_pos));
     }
 }
 

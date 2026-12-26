@@ -114,6 +114,10 @@ public:
     // only rows that already exist.
     const NameRow* find(std::int64_t id, HashType type = HashType::Default);
 
+    // Records that `value_id` belongs to `group_id` (a State or Switch group).
+    void add_group_value(std::int64_t group_id, std::int64_t value_id, bool state);
+    std::span<const std::int64_t> group_values(std::int64_t group_id, bool state) const noexcept;
+
     // Exact row, without fuzzy search.
     const NameRow* row(std::int64_t id) const;
     std::size_t size() const noexcept { return rows_.size(); }
@@ -156,6 +160,8 @@ private:
     Logger logger_;
     std::shared_ptr<const NameDb> database_;
     std::unordered_map<std::int64_t, NameRow> rows_;
+    std::unordered_map<std::int64_t, std::vector<std::int64_t>> state_group_values_;
+    std::unordered_map<std::int64_t, std::vector<std::int64_t>> switch_group_values_;
     std::unordered_map<std::uint32_t, PluginInfo> plugins_;
     std::unordered_map<std::int64_t, std::string> xml_paths_;
     std::unordered_map<std::int64_t, std::unordered_map<std::string, std::string>> source_wavs_;

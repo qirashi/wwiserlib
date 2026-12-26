@@ -47,6 +47,22 @@ void Names::log(LogLevel level, std::string_view message) const {
     }
 }
 
+void Names::add_group_value(std::int64_t group_id, std::int64_t value_id, bool state) {
+    if (group_id <= 0 || value_id <= 0) {
+        return;
+    }
+    auto& values = (state ? state_group_values_ : switch_group_values_)[group_id];
+    if (std::ranges::find(values, value_id) == values.end()) {
+        values.push_back(value_id);
+    }
+}
+
+std::span<const std::int64_t> Names::group_values(std::int64_t group_id, bool state) const noexcept {
+    const auto& map = state ? state_group_values_ : switch_group_values_;
+    const auto it = map.find(group_id);
+    return it == map.end() ? std::span<const std::int64_t>{} : std::span<const std::int64_t>(it->second);
+}
+
 const NameRow* Names::row(std::int64_t id) const {
     const auto it = rows_.find(id);
     return it == rows_.end() ? nullptr : &it->second;

@@ -350,3 +350,143 @@ TEST_CASE("JSON reports retain WAV ShortName by media and language") {
     CHECK(names.source_wav(3, "SFX").empty());
     CHECK(names.source_wav(4, "SFX").empty());
 }
+
+TEST_CASE("companion files record StateGroup and SwitchGroup values") {
+    const auto tmp = std::filesystem::temp_directory_path() / "wwiser_group_values_test";
+    std::filesystem::remove_all(tmp);
+    std::filesystem::create_directories(tmp);
+    const auto write = [&](const char* name, const std::string& content) {
+        const auto file = tmp / name;
+        std::ofstream(file, std::ios::binary) << content;
+        return file;
+    };
+    const auto to_vec = [](std::span<const std::int64_t> values) {
+        return std::vector<std::int64_t>(values.begin(), values.end());
+    };
+    using Ids = std::vector<std::int64_t>;
+
+    // XML: StateGroups, SwitchGroups, self-closing empty group.
+    const auto xml = write("SoundbanksInfo.xml", std::format(R"(
+<SoundBanksInfo>
+  <SoundBanks>
+    <SoundBank Id="1">
+      <StateGroups>
+        <StateGroup Id="{}" Name="SG_Flag" ObjectPath="\States\Default Work Unit\SG_Flag">
+          <States>
+            <State Id="{}" Name="None"/>
+            <State Id="{}" Name="SG_Flag_off"/>
+            <State Id="{}" Name="SG_Flag_on"/>
+          </States>
+        </StateGroup>
+        <StateGroup Id="{}" Name="SG_Empty"/>
+      </StateGroups>
+      <SwitchGroups>
+        <SwitchGroup Id="{}" Name="SW_Mode">
+          <Switches>
+            <Switch Id="{}" Name="SW_Mode_A"/>
+            <Switch Id="{}" Name="SW_Mode_B"/>
+          </Switches>
+        </SwitchGroup>
+      </SwitchGroups>
+    </SoundBank>
+  </SoundBanks>
+</SoundBanksInfo>
+)",
+        fnv::hash("SG_Flag"), fnv::hash("None"), fnv::hash("SG_Flag_off"), fnv::hash("SG_Flag_on"),
+        fnv::hash("SG_Empty"), fnv::hash("SW_Mode"), fnv::hash("SW_Mode_A"), fnv::hash("SW_Mode_B")));
+    Names xml_names;
+    REQUIRE(xml_names.load_soundbanks_xml(xml));
+    CHECK(to_vec(xml_names.group_values(fnv::hash("SG_Flag"), true)) ==
+          Ids{fnv::hash("None"), fnv::hash("SG_Flag_off"), fnv::hash("SG_Flag_on")});
+    CHECK(xml_names.group_values(fnv::hash("SG_Empty"), true).empty());
+    CHECK(to_vec(xml_names.group_values(fnv::hash("SW_Mode"), false)) ==
+          Ids{fnv::hash("SW_Mode_A"), fnv::hash("SW_Mode_B")});
+    CHECK(xml_names.group_values(fnv::hash("SG_Flag"), false).empty());
+
+    // JSON: children before Id/Name, missing Id fallback.
+    const auto json = write("SoundbanksInfo.json", R"({
+  "SoundBanksInfo": {
+    "SoundBanks": [{
+      "StateGroups": [{
+        "States": [
+          {"Name": "None"},
+          {"Name": "SG_Json_off"},
+          {"Name": "SG_Json_on"}
+        ],
+        "Name": "SG_Json"
+      }],
+      "SwitchGroups": [{
+        "Switches": [
+          {"Id": "10", "Name": "bad_hash"},
+          {"Name": "SW_Json_1"}
+        ],
+        "Name": "SW_Json"
+      }]
+    }]
+  }
+})");
+    Names json_names;
+    REQUIRE(json_names.load_soundbanks_json(json));
+    CHECK(to_vec(json_names.group_values(fnv::hash("SG_Json"), true)) ==
+          Ids{fnv::hash("None"), fnv::hash("SG_Json_off"), fnv::hash("SG_Json_on")});
+    CHECK(to_vec(json_names.group_values(fnv::hash("SW_Json"), false)) == Ids{fnv::hash("SW_Json_1")});
+
+    // <bank>.txt: State/Switch sections use ObjectPath parent; State Group/Switch Group do not.
+    const auto txt = write("Init.txt", std::format(
+        "State Group\tID\tName\tWwise Object Path\n"
+        "\t{}\tSG_Txt\t\\States\\Default Work Unit\\SG_Txt\n"
+        "State\tID\tName\tWwise Object Path\n"
+        "\t{}\tSG_Txt_off\t\\States\\Default Work Unit\\SG_Txt\\SG_Txt_off\n"
+        "\t{}\tSG_Txt_on\t\\States\\Default Work Unit\\SG_Txt\\SG_Txt_on\n"
+        "Switch\tID\tName\tWwise Object Path\n"
+        "\t{}\tSW_Txt_A\t\\Switches\\Default Work Unit\\SW_Txt\\SW_Txt_A\n",
+        fnv::hash("SG_Txt"), fnv::hash("SG_Txt_off"), fnv::hash("SG_Txt_on"), fnv::hash("SW_Txt_A")));
+    Names txt_names;
+    REQUIRE(txt_names.load_bank_txt(txt));
+    CHECK(to_vec(txt_names.group_values(fnv::hash("SG_Txt"), true)) ==
+          Ids{fnv::hash("SG_Txt_off"), fnv::hash("SG_Txt_on")});
+    CHECK(to_vec(txt_names.group_values(fnv::hash("SW_Txt"), false)) == Ids{fnv::hash("SW_Txt_A")});
+
+    // Wwise_IDs.h: both Allman and single-line braces, comments ignored.
+    const auto header = write("Wwise_IDs.h", std::format(R"(
+namespace AK
+{{
+    namespace STATES
+    {{
+        namespace SG_Hdr
+        {{
+            static const AkUniqueID GROUP = {}U;
+            namespace STATE
+            {{
+                static const AkUniqueID NONE = {}U;
+                static const AkUniqueID SG_HDR_OFF = {}U; // comment
+                // static const AkUniqueID IGNORED = 999U;
+                static const AkUniqueID SG_HDR_ON = {}U;
+            }}
+        }}
+    }}
+    namespace SWITCHES {{
+        namespace SW_Hdr {{
+            namespace SWITCH {{ static const AkUniqueID SW_HDR_ONE = {}U; }}
+        }}
+    }}
+}}
+)",
+        fnv::hash("SG_Hdr"), fnv::hash("NONE"), fnv::hash("SG_HDR_OFF"), fnv::hash("SG_HDR_ON"),
+        fnv::hash("SW_HDR_ONE")));
+    Names hdr_names;
+    REQUIRE(hdr_names.load_ids_header(header));
+    CHECK(to_vec(hdr_names.group_values(fnv::hash("SG_Hdr"), true)) ==
+          Ids{fnv::hash("NONE"), fnv::hash("SG_HDR_OFF"), fnv::hash("SG_HDR_ON")});
+    CHECK(to_vec(hdr_names.group_values(fnv::hash("SW_Hdr"), false)) == Ids{fnv::hash("SW_HDR_ONE")});
+    CHECK_FALSE(hdr_names.row(999));
+
+    // Copy keeps group values.
+    Names copied = xml_names;
+    CHECK(to_vec(copied.group_values(fnv::hash("SG_Flag"), true)) ==
+          Ids{fnv::hash("None"), fnv::hash("SG_Flag_off"), fnv::hash("SG_Flag_on")});
+    CHECK(to_vec(copied.group_values(fnv::hash("SW_Mode"), false)) ==
+          Ids{fnv::hash("SW_Mode_A"), fnv::hash("SW_Mode_B")});
+
+    std::filesystem::remove_all(tmp);
+}
