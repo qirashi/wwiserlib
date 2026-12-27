@@ -100,6 +100,10 @@ public:
     std::string_view object_path(std::int64_t id) const;
     // WAV ShortName from JSON/XML reports, including any source folders.
     std::string_view source_wav(std::int64_t id, std::string_view language) const;
+    // Whether any source WAV entry (including a conflict marker) exists for `id`.
+    bool has_source_wav(std::int64_t id) const noexcept;
+    // Adds a source WAV path without creating a NameRow. Existing entries are kept.
+    bool add_source_wav(std::int64_t id, std::string_view wav, std::string_view language = {});
     // Companion reports successfully read (SoundbanksInfo, per-bank reports, PluginInfo).
     std::span<const LoadedReport> loaded_reports() const noexcept { return loaded_reports_; }
     bool load_bank_txt(const std::filesystem::path& file);         // <bank>.txt

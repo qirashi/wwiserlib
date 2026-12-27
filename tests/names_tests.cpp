@@ -351,6 +351,47 @@ TEST_CASE("JSON reports retain WAV ShortName by media and language") {
     CHECK(names.source_wav(4, "SFX").empty());
 }
 
+TEST_CASE("add_source_wav keeps media paths separate from NameRow and respects conflicts") {
+    Names names;
+    CHECK_FALSE(names.add_source_wav(0, "bad.wav"));
+    CHECK_FALSE(names.add_source_wav(-1, "bad.wav"));
+    CHECK_FALSE(names.add_source_wav(UINT32_MAX, "bad.wav"));
+    CHECK_FALSE(names.add_source_wav(42, "bad.wem"));
+    CHECK_FALSE(names.has_source_wav(42));
+
+    CHECK(names.add_source_wav(42, "dir/gun.wav"));
+    CHECK_FALSE(names.add_source_wav(42, "dir/other.wav"));
+    CHECK(names.has_source_wav(42));
+    CHECK_FALSE(names.row(42));
+    CHECK(names.source_wav(42, "SFX") == R"(dir\gun.wav)");
+    CHECK(names.source_wav(42, "Russian") == R"(dir\gun.wav)");
+    CHECK(names.source_wav(42, "") == R"(dir\gun.wav)");
+
+    // Explicit language overrides neutral; conflict marker blocks fallback.
+    const ReportFolder reports;
+    const auto json = reports.folder / "conflict.json";
+    std::ofstream(json) << R"json({"Files":[
+        {"Id":10,"ShortName":"first.wav","Language":"SFX"},
+        {"Id":10,"ShortName":"second.wav","Language":"SFX"},
+        {"Id":11,"ShortName":"shared/line.wav","Language":"English(US)"},
+        {"Id":11,"ShortName":"shared\\line.wav","Language":"French(Canada)"},
+        {"Id":12,"ShortName":"en/line.wav","Language":"English(US)"},
+        {"Id":12,"ShortName":"fr/line.wav","Language":"French(Canada)"},
+        {"Id":13,"ShortName":"lang_specific.wav","Language":"English(US)"}
+    ]})json";
+    REQUIRE(names.load_soundbanks_json(json));
+    CHECK(names.add_source_wav(10, "fallback.wav"));
+    CHECK(names.has_source_wav(10));
+    CHECK(names.source_wav(10, "SFX").empty());
+    CHECK(names.source_wav(10, "Russian") == "fallback.wav");
+    CHECK(names.source_wav(11, "") == R"(shared\line.wav)");
+    CHECK(names.source_wav(12, "").empty());
+    CHECK(names.add_source_wav(13, "neutral.wav"));
+    CHECK(names.source_wav(13, "English(US)") == "lang_specific.wav");
+    CHECK(names.source_wav(13, "Russian") == "neutral.wav");
+    CHECK(names.source_wav(13, "") == "neutral.wav");
+}
+
 TEST_CASE("companion files record StateGroup and SwitchGroup values") {
     const auto tmp = std::filesystem::temp_directory_path() / "wwiser_group_values_test";
     std::filesystem::remove_all(tmp);

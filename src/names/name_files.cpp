@@ -540,11 +540,44 @@ std::string_view Names::source_wav(std::int64_t id, std::string_view language) c
         return {};
     }
     const auto& paths = source->second;
-    if (const auto exact = paths.find(detail::ascii_lower(language)); exact != paths.end()) {
-        return exact->second;
+    if (!language.empty()) {
+        if (const auto exact = paths.find(detail::ascii_lower(language)); exact != paths.end()) {
+            return exact->second;
+        }
+        const auto neutral = paths.find("");
+        return neutral == paths.end() ? std::string_view{} : std::string_view(neutral->second);
     }
-    const auto neutral = paths.find("");
-    return neutral == paths.end() ? std::string_view{} : std::string_view(neutral->second);
+    if (const auto neutral = paths.find(""); neutral != paths.end()) {
+        return neutral->second;
+    }
+    if (const auto sfx = paths.find("sfx"); sfx != paths.end()) {
+        return sfx->second;
+    }
+    std::string_view common;
+    for (const auto& [lang, wav] : paths) {
+        if (wav.empty()) {
+            return {};
+        }
+        if (common.empty()) {
+            common = wav;
+        } else if (!detail::iequals(common, wav)) {
+            return {};
+        }
+    }
+    return common;
+}
+
+bool Names::has_source_wav(std::int64_t id) const noexcept {
+    return source_wavs_.contains(id);
+}
+
+bool Names::add_source_wav(std::int64_t id, std::string_view wav, std::string_view language) {
+    if (id <= 0 || id >= UINT32_MAX || !ends_with_wav(wav)) {
+        return false;
+    }
+    std::string normalized(wav);
+    std::ranges::replace(normalized, '/', '\\');
+    return source_wavs_[id].try_emplace(detail::ascii_lower(language), std::move(normalized)).second;
 }
 
 bool Names::load_bank_txt(const std::filesystem::path& file) {
