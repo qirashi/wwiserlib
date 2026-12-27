@@ -490,3 +490,101 @@ namespace AK
 
     std::filesystem::remove_all(tmp);
 }
+
+TEST_CASE("XML reports retain WAV ShortName by media and language") {
+    const ReportFolder reports;
+    const auto xml = reports.folder / "SoundbanksInfo.xml";
+    std::ofstream(xml, std::ios::binary) << std::format(R"xml(<?xml version="1.0" encoding="utf-8"?>
+<SoundBanksInfo>
+  <SoundBanks>
+    <SoundBank Id="10" Language="SFX">
+      <ShortName>test_bank</ShortName>
+      <Media>
+        <File Id="1" Language="English(US)">
+          <ShortName>voices\line.wav</ShortName>
+          <Path>English(US)/cached.wem</Path>
+        </File>
+        <File Id="1" Language="French(Canada)">
+          <ShortName>voix/ligne.wav</ShortName>
+        </File>
+        <File Id="1" Language="English(US)">
+          <ShortName>voices/line.wav</ShortName>
+        </File>
+        <File Id="2" Language="SFX">
+          <ShortName>fx\hit.wav</ShortName>
+        </File>
+        <File Id="3" Language="SFX">
+          <ShortName>not_a_wav</ShortName>
+        </File>
+        <File Id="4" Language="SFX">
+          <ShortName>first.wav</ShortName>
+        </File>
+        <File Id="4" Language="SFX">
+          <ShortName>second.wav</ShortName>
+        </File>
+      </Media>
+      <Busses>
+        <Bus Id="{}" Name="Master Audio Bus"/>
+      </Busses>
+    </SoundBank>
+  </SoundBanks>
+</SoundBanksInfo>
+)xml",
+        fnv::hash("Master Audio Bus"));
+    Names names;
+    REQUIRE(names.load_soundbanks_xml(xml));
+    CHECK(names.source_wav(1, "english(us)") == R"(voices\line.wav)");
+    CHECK(names.source_wav(1, "French(Canada)") == R"(voix\ligne.wav)");
+    CHECK(names.source_wav(1, "SFX").empty());
+    CHECK(names.source_wav(2, "SFX") == R"(fx\hit.wav)");
+    CHECK(names.source_wav(3, "SFX").empty());
+    CHECK(names.source_wav(4, "SFX").empty());
+    const auto bus_id = fnv::hash("Master Audio Bus");
+    REQUIRE(names.row(bus_id));
+    CHECK(names.row(bus_id)->extended);
+    CHECK(names.row(bus_id)->hashname == "Master Audio Bus");
+    CHECK(names.row(10)->guidname == "test_bank");
+}
+
+TEST_CASE("Names records loaded SoundbanksInfo, bank reports and PluginInfo") {
+    const ReportFolder reports;
+    const auto sbi_json = reports.folder / "SoundbanksInfo.json";
+    const auto sbi_xml = reports.folder / "SoundbanksInfo.xml";
+    const auto bank_txt = reports.folder / "Test.txt";
+    const auto plugin_xml = reports.folder / "PluginInfo.xml";
+    const auto plugin_json = reports.folder / "PluginInfo.json";
+    std::ofstream(sbi_json) << R"({"SoundBanksInfo":{}})";
+    std::ofstream(sbi_xml) << "<SoundBanksInfo/>";
+    std::ofstream(bank_txt) << "Event\tID\tName\n";
+    std::ofstream(plugin_xml) << "<PluginInfo/>";
+    std::ofstream(plugin_json) << R"({"PluginInfo":{"Plugins":[]}})";
+
+    Names names;
+    CHECK(names.loaded_reports().empty());
+    CHECK_FALSE(names.load_soundbanks_xml(reports.folder / "Missing.xml"));
+    CHECK(names.loaded_reports().empty());
+
+    REQUIRE(names.load_soundbanks_json(sbi_json));
+    REQUIRE(names.load_soundbanks_xml(sbi_xml));
+    REQUIRE(names.load_bank_txt(bank_txt));
+    REQUIRE(names.load_plugin_info(plugin_xml));
+    REQUIRE(names.load_plugin_info(plugin_json));
+    CHECK_FALSE(names.load_soundbanks_json(sbi_json));  // duplicate skipped
+
+    const auto loaded = names.loaded_reports();
+    REQUIRE(loaded.size() == 5);
+    CHECK(loaded[0].kind == ReportKind::SoundbanksInfo);
+    CHECK(loaded[0].file == sbi_json);
+    CHECK(loaded[1].kind == ReportKind::SoundbanksInfo);
+    CHECK(loaded[1].file == sbi_xml);
+    CHECK(loaded[2].kind == ReportKind::BankReport);
+    CHECK(loaded[2].file == bank_txt);
+    CHECK(loaded[3].kind == ReportKind::PluginInfo);
+    CHECK(loaded[3].file == plugin_xml);
+    CHECK(loaded[4].kind == ReportKind::PluginInfo);
+    CHECK(loaded[4].file == plugin_json);
+
+    // Copy preserves loaded_reports.
+    Names copied = names;
+    CHECK(copied.loaded_reports().size() == 5);
+}

@@ -77,37 +77,112 @@ bool contains(std::string_view text, std::string_view part) {
 
 // ------------------------------------------------------------------ SoundbanksInfo.xml
 
-// <Thing Id="12345" Name="Play_Thing" ObjectPath="\Default Work Unit\Play_Thing">
-const regex& xml_id_name() {
-    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .*Name="([a-zA-Z0-9_]+)"(.* ObjectPath="(.+?)")?.+)re");
-    return pattern;
+// Attribute value inside an XML opening tag on a single line, e.g. Id="12345".
+std::string_view xml_attr(std::string_view line, std::string_view key) {
+    std::size_t pos = line.find('<');
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t tag_end = line.find('>', pos);
+    const std::string_view tag = tag_end == std::string_view::npos ? line.substr(pos) : line.substr(pos, tag_end - pos);
+    std::size_t search = 0;
+    while (search < tag.size()) {
+        const auto found = tag.find(key, search);
+        if (found == std::string_view::npos) {
+            return {};
+        }
+        const std::size_t after_key = found + key.size();
+        const bool word_start = found > 0 && (tag[found - 1] == ' ' || tag[found - 1] == '\t');
+        if (word_start && after_key + 1 < tag.size() && tag[after_key] == '=' && tag[after_key + 1] == '"') {
+            const std::size_t val_start = after_key + 2;
+            const std::size_t val_end = tag.find('"', val_start);
+            return val_end == std::string_view::npos ? std::string_view{} : tag.substr(val_start, val_end - val_start);
+        }
+        search = after_key;
+    }
+    return {};
 }
-// <Bus Id="12345" Name="Bus Thing 1,2"/>
-const regex& xml_id_bus_name() {
-    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .*Name="([a-zA-Z0-9_()\- ,]+)"(.* ObjectPath="(.+?)")?.+)re");
-    return pattern;
+
+// Text of a single-line XML element, e.g. <ShortName>a/b.wav</ShortName>.
+std::string_view xml_element_text(std::string_view line, std::string_view tag) {
+    const std::size_t open = line.find('<');
+    if (open == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t start = line.find(tag, open + 1);
+    if (start == std::string_view::npos || start != open + 1) {
+        // Also allow nested or leading-space tags by searching "<tag".
+        std::size_t pos = 0;
+        std::size_t matched = std::string_view::npos;
+        while ((pos = line.find('<', pos)) != std::string_view::npos) {
+            const std::size_t name_start = pos + 1;
+            if (line.substr(name_start).starts_with(tag)) {
+                const std::size_t after = name_start + tag.size();
+                if (after < line.size() && (line[after] == '>' || line[after] == ' ' || line[after] == '\t')) {
+                    matched = pos;
+                    break;
+                }
+            }
+            ++pos;
+        }
+        if (matched == std::string_view::npos) {
+            return {};
+        }
+        const std::size_t gt = line.find('>', matched + 1 + tag.size());
+        if (gt == std::string_view::npos || (gt > 0 && line[gt - 1] == '/')) {
+            return {};
+        }
+        const std::size_t close = line.find("</", gt + 1);
+        if (close == std::string_view::npos || !line.substr(close + 2).starts_with(tag)) {
+            return {};
+        }
+        const std::size_t val_start = gt + 1;
+        return close > val_start ? line.substr(val_start, close - val_start) : std::string_view{};
+    }
+    const std::size_t after = start + tag.size();
+    if (after >= line.size() || (line[after] != '>' && line[after] != ' ' && line[after] != '\t')) {
+        return {};
+    }
+    const std::size_t gt = line.find('>', after);
+    if (gt == std::string_view::npos || (gt > 0 && line[gt - 1] == '/')) {
+        return {};
+    }
+    const std::size_t close = line.find("</", gt + 1);
+    if (close == std::string_view::npos || !line.substr(close + 2).starts_with(tag)) {
+        return {};
+    }
+    const std::size_t val_start = gt + 1;
+    return close > val_start ? line.substr(val_start, close - val_start) : std::string_view{};
 }
-// <Thing Name="Play_Thing">
-const regex& xml_tag_name() {
-    static const regex pattern(R"re(^.*<.+ Name="([a-zA-Z0-9_]+)".*)re");
-    return pattern;
+
+bool is_ascii_digits(std::string_view text) {
+    return !text.empty() && std::ranges::all_of(text, [](unsigned char c) { return c >= '0' && c <= '9'; });
 }
-// <Thing Id="12345" Language="SFX">
-const regex& xml_id() {
-    static const regex pattern(R"re(^.*<.+ Id="([0-9]+)" .+)re");
-    return pattern;
+
+bool is_xml_ident(std::string_view text, bool bus_hash) {
+    if (text.empty()) {
+        return false;
+    }
+    for (unsigned char c : text) {
+        const bool base = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        if (base) {
+            continue;
+        }
+        if (bus_hash && (c == '(' || c == ')' || c == '-' || c == ' ' || c == ',')) {
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
-const regex& xml_short_name() {
-    static const regex pattern(R"re(^.*<ShortName.*>(.+?)</ShortName.*>)re");
-    return pattern;
+
+bool ends_with_wav(std::string_view text) {
+    return text.size() > 4 && detail::iequals(text.substr(text.size() - 4), ".wav");
 }
-const regex& xml_path() {
-    static const regex pattern(R"re(^.*<Path.*>(.+?)</Path.*>)re");
-    return pattern;
-}
-const regex& xml_object_path() {
-    static const regex pattern(R"re(^.*<ObjectPath.*>(.+?)</ObjectPath.*>)re");
-    return pattern;
+
+ReportKind soundbanks_report_kind(const std::filesystem::path& file) {
+    const auto stem = detail::ascii_lower(path_to_utf8(file.stem()));
+    return stem == "soundbanksinfo" ? ReportKind::SoundbanksInfo : ReportKind::BankReport;
 }
 
 // ------------------------------------------------------------------ SoundbanksInfo.json
@@ -376,7 +451,8 @@ bool has_bank_report(const std::filesystem::path& bank) {
 
 // ------------------------------------------------------------------ loading
 
-bool Names::load_file(const std::filesystem::path& file, TextParser parser, bool paths_only) {
+bool Names::load_file(const std::filesystem::path& file, TextParser parser, bool paths_only,
+                      std::optional<ReportKind> report_kind) {
     // A missing file costs one check: the folder of a big
     // game holds tens of thousands of banks without companion files.
     if (!is_file(file)) {
@@ -392,6 +468,9 @@ bool Names::load_file(const std::filesystem::path& file, TextParser parser, bool
     try {
         if (const auto text = detail::read_text(file)) {
             (this->*parser)(*text);
+            if (!paths_only && report_kind) {
+                loaded_reports_.push_back({*report_kind, file});
+            }
             if (text_hook_ && !paths_only) {
                 text_hook_(file, *text);
             }
@@ -406,19 +485,19 @@ bool Names::load_file(const std::filesystem::path& file, TextParser parser, bool
 }
 
 bool Names::load_soundbanks_xml(const std::filesystem::path& file) {
-    return load_file(file, &Names::parse_xml);
+    return load_file(file, &Names::parse_xml, false, soundbanks_report_kind(file));
 }
 
 bool Names::load_soundbanks_json(const std::filesystem::path& file) {
-    return load_file(file, &Names::parse_json);
+    return load_file(file, &Names::parse_json, false, soundbanks_report_kind(file));
 }
 
 bool Names::load_plugin_info(const std::filesystem::path& file) {
     const auto extension = detail::ascii_lower(path_to_utf8(file.extension()));
     if (extension == ".xml") {
-        return load_file(file, &Names::parse_plugin_xml);
+        return load_file(file, &Names::parse_plugin_xml, false, ReportKind::PluginInfo);
     }
-    return extension == ".json" && load_file(file, &Names::parse_plugin_json);
+    return extension == ".json" && load_file(file, &Names::parse_plugin_json, false, ReportKind::PluginInfo);
 }
 
 bool Names::load_soundbanks_xml_paths(const std::filesystem::path& file) {
@@ -469,7 +548,7 @@ std::string_view Names::source_wav(std::int64_t id, std::string_view language) c
 }
 
 bool Names::load_bank_txt(const std::filesystem::path& file) {
-    return load_file(file, &Names::parse_txt);
+    return load_file(file, &Names::parse_txt, false, ReportKind::BankReport);
 }
 
 bool Names::load_ids_header(const std::filesystem::path& file) {
@@ -590,14 +669,46 @@ void Names::add_text_id(std::string_view id, std::string_view name, std::string_
 
 // ------------------------------------------------------------------ parsers
 
+void Names::record_source_wav(std::int64_t id, std::string_view language, std::string_view wav) {
+    if (id <= 0 || id >= UINT32_MAX || !ends_with_wav(wav)) {
+        return;
+    }
+    std::string normalized(wav);
+    std::ranges::replace(normalized, '/', '\\');
+    auto& paths = source_wavs_[id];
+    // Multiple reports for the same source may disagree. Use a
+    // generated filename if they supply different original paths.
+    const auto [it, inserted] = paths.try_emplace(detail::ascii_lower(language), std::move(normalized));
+    if (!inserted && !detail::iequals(it->second, normalized)) {
+        it->second.clear();
+    }
+}
+
 void Names::parse_xml(std::string_view text) {
     // SoundbanksInfo.xml: <(object) Id="(id)" Name="(name)" ...> or Id plus
     // <ShortName>/<Path>/<ObjectPath> elements on the next lines.
-    std::string id, name, objpath, path;
-    const auto reset = [&] { id.clear(), name.clear(), objpath.clear(), path.clear(); };
+    std::string id, name, objpath, path, language;
     bool bus_hash = false;
+    bool is_file = false;
+    const auto reset = [&] {
+        id.clear();
+        name.clear();
+        objpath.clear();
+        path.clear();
+        language.clear();
+        bus_hash = false;
+        is_file = false;
+    };
+    const auto flush = [&] {
+        if (!id.empty() && !name.empty()) {
+            const auto parsed_id = parse_id(id);
+            add(parsed_id, name, objpath, path, OnRepeat::NoCaps, bus_hash);
+            if (is_file) {
+                record_source_wav(parsed_id, language, name);
+            }
+        }
+    };
     std::optional<std::pair<std::int64_t, bool>> active_group;  // (group_id, is_state)
-    Groups groups;
 
     for (const std::string_view line : detail::Lines(text)) {
         if (contains(line, "</StateGroup>") || contains(line, "</SwitchGroup>")) {
@@ -607,10 +718,12 @@ void Names::parse_xml(std::string_view text) {
         const bool is_switch_group = contains(line, "<SwitchGroup ");
         if (is_state_group || is_switch_group) {
             std::int64_t group_id = 0;
-            if (match(xml_id_name(), line, groups)) {
-                group_id = resolve_sync_id(group(groups, 1), group(groups, 2));
-            } else if (match(xml_tag_name(), line, groups)) {
-                group_id = resolve_sync_id({}, group(groups, 1));
+            const std::string_view attr_id = xml_attr(line, "Id");
+            const std::string_view attr_name = xml_attr(line, "Name");
+            if (is_ascii_digits(attr_id) && is_xml_ident(attr_name, false)) {
+                group_id = resolve_sync_id(attr_id, attr_name);
+            } else if (is_xml_ident(attr_name, false)) {
+                group_id = resolve_sync_id({}, attr_name);
             }
             if (group_id > 0 && !contains(line, "/>")) {
                 active_group = std::pair{group_id, is_state_group};
@@ -621,51 +734,62 @@ void Names::parse_xml(std::string_view text) {
                    ((active_group->second && contains(line, "<State ")) ||
                     (!active_group->second && contains(line, "<Switch ")))) {
             std::int64_t value_id = 0;
-            if (match(xml_id_name(), line, groups)) {
-                value_id = resolve_sync_id(group(groups, 1), group(groups, 2));
-            } else if (match(xml_tag_name(), line, groups)) {
-                value_id = resolve_sync_id({}, group(groups, 1));
+            const std::string_view attr_id = xml_attr(line, "Id");
+            const std::string_view attr_name = xml_attr(line, "Name");
+            if (is_ascii_digits(attr_id) && is_xml_ident(attr_name, false)) {
+                value_id = resolve_sync_id(attr_id, attr_name);
+            } else if (is_xml_ident(attr_name, false)) {
+                value_id = resolve_sync_id({}, attr_name);
             }
             if (value_id > 0) {
                 add_group_value(active_group->first, value_id, active_group->second);
             }
         }
 
-        bus_hash = contains(line, "<Bus ");  // aux buses follow standard rules
-
+        const bool line_bus_hash = contains(line, "<Bus ");  // aux buses follow standard rules
         const bool has_id = contains(line, " Id=\"");
-        if (has_id && contains(line, "Name=\"") && match(bus_hash ? xml_id_bus_name() : xml_id_name(), line, groups)) {
-            if (!id.empty() && !name.empty()) {
-                add_text_id(id, name, objpath, path, bus_hash);
+        if (has_id) {
+            const std::string_view attr_id = xml_attr(line, "Id");
+            if (is_ascii_digits(attr_id)) {
+                if (contains(line, "Name=\"")) {
+                    const std::string_view attr_name = xml_attr(line, "Name");
+                    if (is_xml_ident(attr_name, line_bus_hash)) {
+                        flush();
+                        add_text_id(attr_id, attr_name, xml_attr(line, "ObjectPath"), {}, line_bus_hash);
+                        reset();
+                        continue;
+                    }
+                }
+                flush();
+                reset();
+                id = attr_id;
+                bus_hash = line_bus_hash;
+                is_file = contains(line, "<File ");
+                if (is_file) {
+                    language = xml_attr(line, "Language");
+                }
+                continue;
             }
-            add_text_id(group(groups, 1), group(groups, 2), group(groups, 4), {}, bus_hash);
-            reset();
-            continue;
-        }
-
-        if (has_id && match(xml_id(), line, groups)) {
-            if (!id.empty() && !name.empty()) {
-                add_text_id(id, name, objpath, path);
-            }
-            reset();
-            id = group(groups, 1);
-            continue;
         }
 
         if (id.empty()) {
             continue;
         }
-        if (contains(line, "<ShortName") && match(xml_short_name(), line, groups)) {
-            name = group(groups, 1);
-        } else if (contains(line, "<ObjectPath") && match(xml_object_path(), line, groups)) {
-            objpath = group(groups, 1);
-        } else if (contains(line, "<Path") && match(xml_path(), line, groups)) {
-            path = group(groups, 1);
+        if (contains(line, "<ShortName")) {
+            if (const auto value = xml_element_text(line, "ShortName"); !value.empty()) {
+                name = value;
+            }
+        } else if (contains(line, "<ObjectPath")) {
+            if (const auto value = xml_element_text(line, "ObjectPath"); !value.empty()) {
+                objpath = value;
+            }
+        } else if (contains(line, "<Path")) {
+            if (const auto value = xml_element_text(line, "Path"); !value.empty()) {
+                path = value;
+            }
         }
     }
-    if (!id.empty() && !name.empty()) {
-        add_text_id(id, name, objpath, path, bus_hash);
-    }
+    flush();
 }
 
 void Names::parse_json(std::string_view text) {
@@ -684,17 +808,10 @@ void Names::parse_json(std::string_view text) {
         } else {
             const auto id = parse_id(object.id);
             add(id, object.name, object.objpath, object.path, OnRepeat::NoCaps);
-            if (!object.wav.empty() && id > 0 && id < UINT32_MAX) {
-                auto wav = unescape_json_ ? object.wav : detail::json_unescape(object.wav);
-                auto language = unescape_json_ ? object.language : detail::json_unescape(object.language);
-                std::ranges::replace(wav, '/', '\\');
-                auto& paths = source_wavs_[id];
-                // Multiple reports for the same source may disagree. Use a
-                // generated filename if they supply different original paths.
-                const auto [it, inserted] = paths.try_emplace(detail::ascii_lower(language), std::move(wav));
-                if (!inserted && !detail::iequals(it->second, wav)) {
-                    it->second.clear();
-                }
+            if (!object.wav.empty()) {
+                const std::string wav = unescape_json_ ? object.wav : detail::json_unescape(object.wav);
+                const std::string language = unescape_json_ ? object.language : detail::json_unescape(object.language);
+                record_source_wav(id, language, wav);
             }
         }
         if (object.array_key == "StateGroups" && !object.state_children.empty()) {

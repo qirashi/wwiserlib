@@ -52,6 +52,14 @@ struct PluginInfo {
     std::string dll;
 };
 
+// Which kind of companion report was loaded.
+enum class ReportKind : std::uint8_t { SoundbanksInfo, BankReport, PluginInfo };
+
+struct LoadedReport {
+    ReportKind kind = ReportKind::SoundbanksInfo;
+    std::filesystem::path file;
+};
+
 // Which companion files load_for_banks reads. The defaults read all of
 // them; a big game's SoundbanksInfo is hundreds of MB.
 struct CompanionFiles {
@@ -90,8 +98,10 @@ public:
     // Reads only the ObjectPath values of a companion XML report.
     bool load_soundbanks_xml_paths(const std::filesystem::path& file);
     std::string_view object_path(std::int64_t id) const;
-    // WAV ShortName from JSON, including any source folders.
+    // WAV ShortName from JSON/XML reports, including any source folders.
     std::string_view source_wav(std::int64_t id, std::string_view language) const;
+    // Companion reports successfully read (SoundbanksInfo, per-bank reports, PluginInfo).
+    std::span<const LoadedReport> loaded_reports() const noexcept { return loaded_reports_; }
     bool load_bank_txt(const std::filesystem::path& file);         // <bank>.txt
     bool load_ids_header(const std::filesystem::path& file);       // Wwise_IDs.h
     bool load_list(const std::filesystem::path& file);             // wwnames.txt
@@ -139,7 +149,9 @@ public:
 private:
     using TextParser = void (Names::*)(std::string_view text);  // the whole file, line by line
 
-    bool load_file(const std::filesystem::path& file, TextParser parser, bool paths_only = false);
+    bool load_file(const std::filesystem::path& file, TextParser parser, bool paths_only = false,
+                   std::optional<ReportKind> report_kind = std::nullopt);
+    void record_source_wav(std::int64_t id, std::string_view language, std::string_view wav);
     void parse_xml(std::string_view text);
     void parse_json(std::string_view text);
     void parse_plugin_json(std::string_view text);
@@ -168,6 +180,7 @@ private:
     std::unordered_set<std::string> loaded_path_reports_;
     std::unordered_map<std::int64_t, std::int64_t> fuzzy_ids_;  // by id & 0xFFFFFF00, latest hashname
     std::unordered_set<std::string> loaded_files_;
+    std::vector<LoadedReport> loaded_reports_;
     bool fuzzy_ = true;
     bool repeats_update_caps_ = false;  // "#@repeats-update-caps"
     bool unescape_json_ = false;
