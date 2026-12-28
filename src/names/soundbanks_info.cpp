@@ -426,6 +426,9 @@ std::vector<InfoBank> read_json(std::string_view text, GroupValues& values) {
 
 // &amp; &lt; &gt; &quot; &apos; &#nn; &#xhh;
 std::string xml_unescape(std::string_view text) {
+    if (text.find('&') == std::string_view::npos) {
+        return std::string(text);
+    }
     std::string out;
     out.reserve(text.size());
     for (std::size_t i = 0; i < text.size(); ++i) {
@@ -709,6 +712,51 @@ std::vector<InfoBank> read_xml(std::string_view text, GroupValues& values) {
     return XmlWalk(text, values).run();
 }
 
+std::string_view xml_raw_attr(std::string_view raw_attrs, std::string_view key) noexcept {
+    std::size_t pos = 0;
+    while ((pos = raw_attrs.find(key, pos)) != std::string_view::npos) {
+        const bool word_start =
+            pos > 0 && (raw_attrs[pos - 1] == ' ' || raw_attrs[pos - 1] == '\t' || raw_attrs[pos - 1] == '\r' ||
+                        raw_attrs[pos - 1] == '\n');
+        std::size_t eq = pos + key.size();
+        while (eq < raw_attrs.size() && (raw_attrs[eq] == ' ' || raw_attrs[eq] == '\t')) {
+            ++eq;
+        }
+        if (word_start && eq < raw_attrs.size() && raw_attrs[eq] == '=') {
+            std::size_t quote = eq + 1;
+            while (quote < raw_attrs.size() && (raw_attrs[quote] == ' ' || raw_attrs[quote] == '\t')) {
+                ++quote;
+            }
+            if (quote < raw_attrs.size() && (raw_attrs[quote] == '"' || raw_attrs[quote] == '\'')) {
+                const auto close = raw_attrs.find(raw_attrs[quote], quote + 1);
+                return close == std::string_view::npos ? std::string_view{}
+                                                       : raw_attrs.substr(quote + 1, close - (quote + 1));
+            }
+        }
+        pos += key.size();
+    }
+    return {};
+}
+
+std::size_t find_tag_end(std::string_view text, std::size_t pos) noexcept {
+    while (pos < text.size()) {
+        const char c = text[pos];
+        if (c == '>') {
+            return pos;
+        }
+        if (c == '"' || c == '\'') {
+            const auto close = text.find(c, pos + 1);
+            if (close == std::string_view::npos) {
+                return std::string_view::npos;
+            }
+            pos = close + 1;
+        } else {
+            ++pos;
+        }
+    }
+    return std::string_view::npos;
+}
+
 }  // namespace
 
 const PluginInfo* Names::plugin(std::uint32_t id) const {
@@ -812,38 +860,58 @@ void Names::parse_plugin_xml(std::string_view text) {
 }
 
 void Names::parse_xml_paths(std::string_view text) {
-    std::vector<XmlTag> open;
+    // Store only (tag name, raw attributes) slices to avoid allocating an
+    // attribute vector for every tag in multi-hundred-MB reports.
+    std::vector<std::pair<std::string_view, std::string_view>> open;
+    open.reserve(32);
     std::size_t pos = 0;
     while ((pos = text.find('<', pos)) != std::string_view::npos) {
         if (const auto end = skip_special(text, pos)) {
             pos = *end;
             continue;
         }
-        auto tag = read_tag(text, pos, true);
-        if (!tag) {
+        if (pos + 1 >= text.size()) {
             break;
         }
-        pos = tag->end;
-        if (tag->closing) {
-            if (!open.empty() && open.back().name == tag->name) {
+        const bool closing = text[pos + 1] == '/';
+        const std::size_t name_start = pos + (closing ? 2 : 1);
+        std::size_t name_end = name_start;
+        while (name_end < text.size() && !is_name_end(text[name_end])) {
+            ++name_end;
+        }
+        const auto gt = find_tag_end(text, name_end);
+        if (gt == std::string_view::npos) {
+            break;
+        }
+        const std::string_view tname = text.substr(name_start, name_end - name_start);
+        const bool empty = !closing && gt > pos && text[gt - 1] == '/';
+        const std::size_t content_end = empty ? gt - 1 : gt;
+        const std::string_view raw_attrs =
+            !closing && name_end < content_end ? text.substr(name_end, content_end - name_end) : std::string_view{};
+        pos = gt + 1;
+        if (closing) {
+            if (!open.empty() && open.back().first == tname) {
                 open.pop_back();
             }
             continue;
         }
-        if (!open.empty() && open.front().name == "SoundBanksInfo") {
-            if (tag->name == "ObjectPath" && !tag->empty) {
+        if (!open.empty() && open.front().first == "SoundBanksInfo") {
+            if (tname == "ObjectPath" && !empty) {
                 const auto end = text.find('<', pos);
                 if (end != std::string_view::npos) {
-                    const auto& parent = open.back();
-                    add_xml_path(parent.attribute("Id"), parent.attribute("Name"),
+                    const std::string_view parent_attrs = open.back().second;
+                    add_xml_path(xml_unescape(xml_raw_attr(parent_attrs, "Id")),
+                                 xml_unescape(xml_raw_attr(parent_attrs, "Name")),
                                  xml_unescape(text.substr(pos, end - pos)));
                 }
-            } else {
-                add_xml_path(tag->attribute("Id"), tag->attribute("Name"), tag->attribute("ObjectPath"));
+            } else if (raw_attrs.find("ObjectPath") != std::string_view::npos) {
+                add_xml_path(xml_unescape(xml_raw_attr(raw_attrs, "Id")),
+                             xml_unescape(xml_raw_attr(raw_attrs, "Name")),
+                             xml_unescape(xml_raw_attr(raw_attrs, "ObjectPath")));
             }
         }
-        if (!tag->empty) {
-            open.push_back(std::move(*tag));
+        if (!empty) {
+            open.emplace_back(tname, raw_attrs);
         }
     }
 }

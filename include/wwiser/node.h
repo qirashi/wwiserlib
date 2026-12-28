@@ -502,50 +502,31 @@ private:
     friend class Object;
     friend class ErrorNode;
 
-    struct NameHash {
-        using is_transparent = void;
-        std::size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
-    };
-
-    // Pools of the tree. Node names repeat (a few hundred per game), so each
-    // is kept once; texts are the rare string values and error messages.
+    // Pools of the tree, shared across banks (node names, formatters and bit
+    // part lists repeat across thousands of banks); rare per-bank data lives
+    // in Extra, allocated on first use.
     std::uint32_t name_id(std::string_view name);
-    std::string_view name_at(std::uint32_t id) const noexcept { return name_list_[id]; }
+    std::string_view name_at(std::uint32_t id) const noexcept;
     std::uint32_t add_text(std::string text);
-    std::string& text(std::uint32_t id) noexcept { return texts_[id]; }
-    const std::string& text(std::uint32_t id) const noexcept { return texts_[id]; }
+    std::string& text(std::uint32_t id) noexcept;
+    const std::string& text(std::uint32_t id) const noexcept;
     std::uint16_t formatter_id(const Formatter& formatter);
-    const Formatter* formatter_at(std::uint16_t id) const noexcept { return formatter_list_[id]; }
+    const Formatter* formatter_at(std::uint16_t id) const noexcept;
     // Lists of parts are shared by the fields read alike: a list grows by
     // one part at a time, so each list is kept once with its extensions.
     std::uint16_t part_list_with(std::uint16_t list, const FieldPart& part);
-    std::span<const FieldPart> part_list(std::uint16_t id) const noexcept { return part_lists_[id]; }
+    std::span<const FieldPart> part_list(std::uint16_t id) const noexcept;
 
     void renumber_items(List& list);
     void unlink_count(const Field& field);
     void drop_edited_bytes(const Node& removed);
 
-    struct PartKey {
-        std::uint16_t list;
-        FieldPart part;
-        friend bool operator==(const PartKey&, const PartKey&) = default;
-    };
-    struct PartKeyHash {
-        std::size_t operator()(const PartKey& key) const noexcept;
-    };
+    struct Extra;
+    Extra& ensure_extra();
 
     std::unique_ptr<detail::NodeArena> arena_;
     std::unique_ptr<detail::NodeArena> child_arena_;  // lists of children while they grow
-    std::unordered_map<std::string, std::uint32_t, NameHash, std::equal_to<>> name_ids_;
-    std::vector<std::string_view> name_list_;  // keys of name_ids_
-    std::deque<std::string> texts_;
-    std::unordered_map<const Formatter*, std::uint16_t> formatter_ids_;
-    std::vector<const Formatter*> formatter_list_{nullptr};
-    std::vector<std::vector<FieldPart>> part_lists_ = std::vector<std::vector<FieldPart>>(1);  // 0: no parts
-    std::unordered_map<PartKey, std::uint16_t, PartKeyHash> part_list_ids_;
-    std::unordered_map<const Field*, std::int64_t> part_sources_;               // Field::bit from another value
-    std::unordered_map<const Field*, std::vector<std::uint8_t>> edited_bytes_;  // Field::set_bytes
-    std::unordered_map<const Object*, std::int64_t> wide_bounds_;               // Object::bound past 32 bits
+    std::unique_ptr<Extra> extra_;                    // rare texts, edited bytes, part sources, wide bounds
 
     std::unique_ptr<Reader> reader_;
     std::shared_ptr<Names> names_;

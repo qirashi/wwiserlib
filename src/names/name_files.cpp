@@ -187,73 +187,108 @@ ReportKind soundbanks_report_kind(const std::filesystem::path& file) {
 
 // ------------------------------------------------------------------ SoundbanksInfo.json
 
-// The fields of one JSON object ({...}) that name something.
+// The fields of one JSON object ({...}) that name something. Views point
+// into the file text; escaped strings are decoded only when needed.
+enum class JsonArrayKind : std::uint8_t { Other, States, Switches, StateGroups, SwitchGroups };
+
 struct JsonObject {
-    std::string id, name, objpath, path;
-    std::string wav, language;
-    std::string array_key;
+    std::string_view id, name, objpath, path;
+    std::string_view wav, language;
+    JsonArrayKind array_kind = JsonArrayKind::Other;
     std::vector<std::int64_t> state_children;
     std::vector<std::int64_t> switch_children;
+
+    void clear(JsonArrayKind kind) noexcept {
+        id = {};
+        name = {};
+        objpath = {};
+        path = {};
+        wav = {};
+        language = {};
+        array_kind = kind;
+        state_children.clear();
+        switch_children.clear();
+    }
 };
 
 // The JSON string whose opening quote is at text[pos], as written (escapes
-// are kept: "\\Events\\Thing"); pos ends after its
-// closing quote, or at the end of the line if it isn't closed.
+// are kept: "\\Events\\Thing"); pos ends after its closing quote, or at the
+// end of the line/text if it isn't closed (cut files).
 std::string_view json_string(std::string_view text, std::size_t& pos) {
     const std::size_t start = ++pos;
-    while (pos < text.size() && text[pos] != '"') {
-        pos += text[pos] == '\\' ? 2 : 1;
+    while (pos < text.size()) {
+        const char c = text[pos];
+        if (c == '"') {
+            const auto out = text.substr(start, pos - start);
+            ++pos;  // closing quote
+            return out;
+        }
+        if (c == '\n' || c == '\r') {
+            return text.substr(start, pos - start);
+        }
+        pos += (c == '\\' && pos + 1 < text.size() && text[pos + 1] != '\n' && text[pos + 1] != '\r') ? 2 : 1;
     }
-    pos = std::min(pos, text.size());
-    const auto out = text.substr(start, pos - start);
-    if (pos < text.size()) {
-        ++pos;  // the closing quote
-    }
-    return out;
+    return text.substr(start, pos - start);
 }
 
-// The fields set_json_field keeps.
-bool is_name_key(std::string_view key) noexcept {
-    return key == "Id" || key == "Name" || key == "ShortName" || key == "ObjectPath" || key == "Path" ||
-           key == "Language";
+JsonArrayKind json_array_kind(std::string_view key) noexcept {
+    if (key == "States") {
+        return JsonArrayKind::States;
+    }
+    if (key == "Switches") {
+        return JsonArrayKind::Switches;
+    }
+    if (key == "StateGroups") {
+        return JsonArrayKind::StateGroups;
+    }
+    if (key == "SwitchGroups") {
+        return JsonArrayKind::SwitchGroups;
+    }
+    return JsonArrayKind::Other;
 }
 
-void set_json_field(JsonObject& object, std::string_view key, std::string value) {
+void set_json_field(JsonObject& object, std::string_view key, std::string_view value) {
     if (key == "Id") {
-        object.id = std::move(value);
+        object.id = value;
     } else if (key == "Name" || key == "ShortName") {  // a ShortName becomes a guidname when it doesn't hash
-        if (key == "ShortName" && value.size() > 4 &&
-            detail::iequals(std::string_view(value).substr(value.size() - 4), ".wav")) {
+        if (key == "ShortName" && ends_with_wav(value)) {
             object.wav = value;
         }
-        object.name = std::move(value);
+        object.name = value;
     } else if (key == "ObjectPath") {
-        object.objpath = std::move(value);
+        object.objpath = value;
     } else if (key == "Path") {
-        object.path = std::move(value);
+        object.path = value;
     } else if (key == "Language") {
-        object.language = std::move(value);
+        object.language = value;
     }
 }
 
-// Reads JSON line by line and hands over each object when it closes, inner
-// objects first. Only string fields (and a numeric "Id") are kept, so the
-// schema doesn't matter.
+// Reads JSON in a single pass and hands over each object when it closes, inner
+// objects first. Only string_view slices of kept fields are stored until close,
+// avoiding millions of allocations on large SoundbanksInfo.json files.
 class JsonObjects {
 public:
-    explicit JsonObjects(bool unescape) : unescape_(unescape) {}
+    explicit JsonObjects(bool unescape) : unescape_(unescape) {
+        open_.reserve(16);
+        frames_.reserve(16);
+    }
 
     template <class OnObject>
-    void feed(std::string_view line, OnObject&& on_object) {
+    void feed(std::string_view text, OnObject&& on_object) {
         std::size_t pos = 0;
-        while (pos < line.size()) {
-            const char c = line[pos];
+        while (pos < text.size()) {
+            const char c = text[pos];
             if (c == '{') {
-                const std::string array_key =
-                    (!frames_.empty() && frames_.back().is_array) ? frames_.back().key : std::string{};
-                open_.emplace_back().array_key = array_key;
-                frames_.push_back({false, {}});
-                key_.clear(), ++pos;
+                const JsonArrayKind array_kind =
+                    (!frames_.empty() && frames_.back().is_array) ? frames_.back().kind : JsonArrayKind::Other;
+                if (depth_ == open_.size()) {
+                    open_.emplace_back();
+                }
+                open_[depth_++].clear(array_kind);
+                frames_.push_back({false, JsonArrayKind::Other});
+                key_ = {};
+                ++pos;
             } else if (c == '}') {
                 if (!frames_.empty() && !frames_.back().is_array) {
                     frames_.pop_back();
@@ -261,20 +296,22 @@ public:
                 close(on_object);
                 ++pos;
             } else if (c == '[') {
-                frames_.push_back({true, key_});
-                key_.clear(), ++pos;
+                frames_.push_back({true, json_array_kind(key_)});
+                key_ = {};
+                ++pos;
             } else if (c == ']') {
                 if (!frames_.empty() && frames_.back().is_array) {
                     frames_.pop_back();
                 }
-                key_.clear(), ++pos;
+                key_ = {};
+                ++pos;
             } else if (c == '"') {
-                read_string(line, pos);
+                read_string(text, pos);
             } else if (c == '-' || (c >= '0' && c <= '9')) {
-                read_number(line, pos);
+                read_number(text, pos);
             } else {
                 if (c == ',') {
-                    key_.clear();
+                    key_ = {};
                 }
                 ++pos;
             }
@@ -284,7 +321,7 @@ public:
     // Objects left open at the end of a cut file.
     template <class OnObject>
     void finish(OnObject&& on_object) {
-        while (!open_.empty()) {
+        while (depth_ > 0) {
             close(on_object);
         }
     }
@@ -292,58 +329,64 @@ public:
 private:
     template <class OnObject>
     void close(OnObject& on_object) {
-        key_.clear();
-        if (open_.empty()) {
+        key_ = {};
+        if (depth_ == 0) {
             return;
         }
-        const JsonObject object = std::move(open_.back());
-        open_.pop_back();
-        if (!open_.empty() && (object.array_key == "States" || object.array_key == "Switches")) {
-            if (const std::int64_t child_id = resolve_sync_id(object.id, object.name); child_id > 0) {
-                auto& target = object.array_key == "States" ? open_.back().state_children : open_.back().switch_children;
+        JsonObject& object = open_[--depth_];
+        if (depth_ > 0 && (object.array_kind == JsonArrayKind::States || object.array_kind == JsonArrayKind::Switches)) {
+            std::string_view name_view = object.name;
+            std::string name_buf;
+            if (unescape_ && name_view.find('\\') != std::string_view::npos) {
+                name_buf = detail::json_unescape(name_view);
+                name_view = name_buf;
+            }
+            if (const std::int64_t child_id = resolve_sync_id(object.id, name_view); child_id > 0) {
+                JsonObject& parent = open_[depth_ - 1];
+                auto& target = object.array_kind == JsonArrayKind::States ? parent.state_children : parent.switch_children;
                 target.push_back(child_id);
             }
         }
         on_object(object);
     }
 
-    void read_string(std::string_view line, std::size_t& pos) {
-        const std::string_view text = json_string(line, pos);
-        while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t')) {
+    void read_string(std::string_view text, std::size_t& pos) {
+        const std::string_view value = json_string(text, pos);
+        while (pos < text.size() && (text[pos] == ' ' || text[pos] == '\t')) {
             ++pos;
         }
-        if (pos < line.size() && line[pos] == ':') {
-            key_.assign(text);
+        if (pos < text.size() && text[pos] == ':') {
+            key_ = value;
             ++pos;
             return;
         }
-        // only the values that are kept are copied: big files have millions
-        if (!open_.empty() && is_name_key(key_)) {
-            set_json_field(open_.back(), key_, unescape_ ? detail::json_unescape(text) : std::string(text));
+        if (depth_ > 0 && !key_.empty()) {
+            set_json_field(open_[depth_ - 1], key_, value);
         }
-        key_.clear();
+        key_ = {};
     }
 
-    void read_number(std::string_view line, std::size_t& pos) {
+    void read_number(std::string_view text, std::size_t& pos) {
         const std::size_t start = pos;
-        while (pos < line.size() && line[pos] != ',' && line[pos] != '}' && line[pos] != ']' && line[pos] != ' ' &&
-               line[pos] != '\t') {
+        while (pos < text.size() && text[pos] != ',' && text[pos] != '}' && text[pos] != ']' && text[pos] != ' ' &&
+               text[pos] != '\t' && text[pos] != '\r' && text[pos] != '\n') {
             ++pos;
         }
-        if (key_ == "Id" && !open_.empty()) {
-            set_json_field(open_.back(), key_, std::string(line.substr(start, pos - start)));
+        if (key_ == "Id" && depth_ > 0) {
+            open_[depth_ - 1].id = text.substr(start, pos - start);
         }
-        key_.clear();
+        key_ = {};
     }
 
     struct ContainerFrame {
         bool is_array = false;
-        std::string key;
+        JsonArrayKind kind = JsonArrayKind::Other;
     };
 
     std::vector<JsonObject> open_;
+    std::size_t depth_ = 0;
     std::vector<ContainerFrame> frames_;
-    std::string key_;
+    std::string_view key_;
     bool unescape_ = false;
 };
 
@@ -413,18 +456,74 @@ bool is_file(const std::filesystem::path& file) {
     return std::filesystem::is_regular_file(file, error);
 }
 
+std::string entry_key(std::string name) {
+#ifdef _WIN32
+    return detail::ascii_lower(name);
+#else
+    return name;
+#endif
+}
+
+// Companion filenames (.json/.xml/.txt/.h) of each directory, scanned once so
+// big Unreal games don't pay hundreds of thousands of is_file() syscalls.
+class FolderFiles {
+public:
+    bool contains(const std::filesystem::path& folder, std::string_view filename) {
+        return files_in(folder).contains(entry_key(std::string(filename)));
+    }
+
+    bool contains(const std::filesystem::path& file) {
+        return contains(file.parent_path(), path_to_utf8(file.filename()));
+    }
+
+    bool has_bank_report(const std::filesystem::path& bank) {
+        const auto folder = bank.parent_path();
+        const auto stem = path_to_utf8(bank.stem());
+        const auto& files = files_in(folder);
+        return files.contains(entry_key(stem + ".json")) || files.contains(entry_key(stem + ".xml")) ||
+               files.contains(entry_key(stem + ".txt"));
+    }
+
+private:
+    const std::unordered_set<std::string>& files_in(const std::filesystem::path& folder) {
+        const std::string key = path_to_utf8(folder);
+        auto [it, inserted] = folders_.try_emplace(key);
+        if (inserted) {
+            const auto target = folder.empty() ? std::filesystem::path(".") : folder;
+            std::error_code error;
+            for (std::filesystem::directory_iterator dir(target, std::filesystem::directory_options::skip_permission_denied,
+                                                         error),
+                 end;
+                 !error && dir != end; dir.increment(error)) {
+                std::error_code entry_error;
+                if (!dir->is_regular_file(entry_error)) {
+                    continue;
+                }
+                const auto name = path_to_utf8(dir->path().filename());
+                const auto ext = detail::ascii_lower(path_to_utf8(dir->path().extension()));
+                if (ext == ".json" || ext == ".xml" || ext == ".txt" || ext == ".h") {
+                    it->second.insert(entry_key(name));
+                }
+            }
+        }
+        return it->second;
+    }
+
+    std::unordered_map<std::string, std::unordered_set<std::string>> folders_;
+};
+
 // An .xml report is read unless its .json is there and preferred.
-bool wants_xml(const std::filesystem::path& xml, const CompanionFiles& companions) {
-    return !companions.json_over_xml || !is_file(sibling(xml, ".json"));
+bool wants_xml(const std::filesystem::path& xml, const CompanionFiles& companions, FolderFiles& files) {
+    return !companions.json_over_xml || !files.contains(sibling(xml, ".json"));
 }
 
 // Folders whose SoundbanksInfo is read: all of them, or only those with a
 // bank that has no report of its own.
 std::unordered_set<std::string> shared_info_folders(std::span<const std::filesystem::path> banks,
-                                                    const CompanionFiles& companions) {
+                                                    const CompanionFiles& companions, FolderFiles& files) {
     std::unordered_set<std::string> folders;
     for (const auto& bank : banks) {
-        if (!companions.shared_only_when_needed || !has_bank_report(bank)) {
+        if (!companions.shared_only_when_needed || !files.has_bank_report(bank)) {
             folders.insert(path_to_utf8(bank.parent_path()));
         }
     }
@@ -625,17 +724,21 @@ void Names::load_for_banks(std::span<const Root* const> banks, std::span<const s
     }
 
     // bank names double as hashnames; path parts too, just in case (UE4 event banks)
+    std::unordered_set<std::string_view> added_paths;
     for (const Root* bank : banks) {
         add(std::nullopt, bank->bank_name());
         const std::string& path = bank->path();
-        const char separator = contains(path, "\\") ? '\\' : '/';
-        for (const auto& part : detail::split_utf8(path, std::u32string(1, separator))) {
-            add(std::nullopt, part);
+        if (added_paths.insert(path).second) {
+            const char separator = contains(path, "\\") ? '\\' : '/';
+            for (const auto& part : detail::split_utf8(path, std::u32string(1, separator))) {
+                add(std::nullopt, part);
+            }
         }
     }
 
-    // from more to less common; the files of a folder are looked for once
-    const auto shared_folders = shared_info_folders(files, companions);
+    // from more to less common; the files of a folder are listed once
+    FolderFiles folder_files;
+    const auto shared_folders = shared_info_folders(files, companions, folder_files);
     std::unordered_set<std::string> folders_read;
     for (const auto& file : files) {
         const auto folder = file.parent_path();
@@ -643,23 +746,32 @@ void Names::load_for_banks(std::span<const Root* const> banks, std::span<const s
         const bool shared = shared_folders.contains(folder_key) && folders_read.insert(folder_key).second;
         const auto shared_xml = folder / "SoundbanksInfo.xml";
         const auto bank_xml = sibling(file, ".xml");
-        const bool full_shared_xml = shared && wants_xml(shared_xml, companions);
-        const bool full_bank_xml = wants_xml(bank_xml, companions);
+        const auto bank_txt = sibling(file, ".txt");
+        const auto shared_json = folder / "SoundbanksInfo.json";
+        const auto bank_json = sibling(file, ".json");
+        const bool has_shared_xml = shared && folder_files.contains(shared_xml);
+        const bool has_bank_xml = folder_files.contains(bank_xml);
+        const bool full_shared_xml = has_shared_xml && wants_xml(shared_xml, companions, folder_files);
+        const bool full_bank_xml = has_bank_xml && wants_xml(bank_xml, companions, folder_files);
         if (full_shared_xml) {
             load_soundbanks_xml(shared_xml);
         }
         if (full_bank_xml) {
             load_soundbanks_xml(bank_xml);
         }
-        load_bank_txt(sibling(file, ".txt"));
-        if (shared) {
-            load_soundbanks_json(folder / "SoundbanksInfo.json");
+        if (folder_files.contains(bank_txt)) {
+            load_bank_txt(bank_txt);
         }
-        load_soundbanks_json(sibling(file, ".json"));
-        if (!full_bank_xml) {
+        if (shared && folder_files.contains(shared_json)) {
+            load_soundbanks_json(shared_json);
+        }
+        if (folder_files.contains(bank_json)) {
+            load_soundbanks_json(bank_json);
+        }
+        if (has_bank_xml && !full_bank_xml) {
             load_soundbanks_xml_paths(bank_xml);
         }
-        if (shared && !full_shared_xml) {
+        if (has_shared_xml && !full_shared_xml) {
             load_soundbanks_xml_paths(shared_xml);
         }
     }
@@ -675,18 +787,30 @@ void Names::load_for_banks(std::span<const Root* const> banks, std::span<const s
     const auto folders = unique_folders(files);
     for (const auto& folder : folders) {
         for (const auto& dir : {folder, folder.parent_path()}) {
-            load_plugin_info(dir / "PluginInfo.json");
-            load_plugin_info(dir / "PluginInfo.xml");
+            if (folder_files.contains(dir, "PluginInfo.json")) {
+                load_plugin_info(dir / "PluginInfo.json");
+            }
+            if (folder_files.contains(dir, "PluginInfo.xml")) {
+                load_plugin_info(dir / "PluginInfo.xml");
+            }
         }
     }
     for (const auto& folder : folders) {
-        load_list(folder / "wwnames.txt");
-        load_list(folder / ".." / "wwnames.txt");
+        if (folder_files.contains(folder, "wwnames.txt")) {
+            load_list(folder / "wwnames.txt");
+        }
+        if (folder_files.contains(folder.parent_path(), "wwnames.txt")) {
+            load_list(folder / ".." / "wwnames.txt");
+        }
     }
     // names in CAPS, so less priority
     for (const auto& folder : folders) {
-        load_ids_header(folder / "Wwise_IDs.h");
-        load_ids_header(folder / ".." / "Wwise_IDs.h");
+        if (folder_files.contains(folder, "Wwise_IDs.h")) {
+            load_ids_header(folder / "Wwise_IDs.h");
+        }
+        if (folder_files.contains(folder.parent_path(), "Wwise_IDs.h")) {
+            load_ids_header(folder / ".." / "Wwise_IDs.h");
+        }
     }
     for (const auto& list : extra_lists) {
         load_list(list);
@@ -832,29 +956,42 @@ void Names::parse_json(std::string_view text) {
     // bank the names of its events when they have no "Id". Here the fields of
     // an object belong to it in any order, and an object with a name but no
     // "Id" (such events, game parameters) adds the name as a hashname.
-    const auto add_object = [this](const JsonObject& object) {
+    std::string scratch_name, scratch_objpath, scratch_path, scratch_wav, scratch_lang;
+    const auto as_view = [](std::string_view raw, bool unescape, std::string& buf) -> std::string_view {
+        if (unescape && raw.find('\\') != std::string_view::npos) {
+            buf = detail::json_unescape(raw);
+            return buf;
+        }
+        return raw;
+    };
+    const auto add_object = [&](const JsonObject& object) {
         if (object.name.empty()) {
             return;
         }
+        const std::string_view name = as_view(object.name, unescape_json_, scratch_name);
+        const std::string_view objpath = as_view(object.objpath, unescape_json_, scratch_objpath);
+        const std::string_view path = as_view(object.path, unescape_json_, scratch_path);
         if (object.id.empty()) {
-            add(std::nullopt, object.name, object.objpath, object.path, OnRepeat::NoCaps);
+            add(std::nullopt, name, objpath, path, OnRepeat::NoCaps);
         } else {
             const auto id = parse_id(object.id);
-            add(id, object.name, object.objpath, object.path, OnRepeat::NoCaps);
+            add(id, name, objpath, path, OnRepeat::NoCaps);
             if (!object.wav.empty()) {
-                const std::string wav = unescape_json_ ? object.wav : detail::json_unescape(object.wav);
-                const std::string language = unescape_json_ ? object.language : detail::json_unescape(object.language);
-                record_source_wav(id, language, wav);
+                const std::string_view wav = as_view(object.wav, true, scratch_wav);
+                if (ends_with_wav(wav)) {
+                    const std::string_view language = as_view(object.language, true, scratch_lang);
+                    record_source_wav(id, language, wav);
+                }
             }
         }
-        if (object.array_key == "StateGroups" && !object.state_children.empty()) {
-            if (const std::int64_t group_id = resolve_sync_id(object.id, object.name); group_id > 0) {
+        if (object.array_kind == JsonArrayKind::StateGroups && !object.state_children.empty()) {
+            if (const std::int64_t group_id = resolve_sync_id(object.id, name); group_id > 0) {
                 for (const std::int64_t child_id : object.state_children) {
                     add_group_value(group_id, child_id, true);
                 }
             }
-        } else if (object.array_key == "SwitchGroups" && !object.switch_children.empty()) {
-            if (const std::int64_t group_id = resolve_sync_id(object.id, object.name); group_id > 0) {
+        } else if (object.array_kind == JsonArrayKind::SwitchGroups && !object.switch_children.empty()) {
+            if (const std::int64_t group_id = resolve_sync_id(object.id, name); group_id > 0) {
                 for (const std::int64_t child_id : object.switch_children) {
                     add_group_value(group_id, child_id, false);
                 }
@@ -862,9 +999,7 @@ void Names::parse_json(std::string_view text) {
         }
     };
     JsonObjects objects(unescape_json_);
-    for (const std::string_view line : detail::Lines(text)) {
-        objects.feed(line, add_object);
-    }
+    objects.feed(text, add_object);
     objects.finish(add_object);
 }
 

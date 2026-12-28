@@ -8,8 +8,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <format>
+#include <mutex>
 #include <type_traits>
 
 namespace wwiser {
@@ -37,9 +39,15 @@ public:
         return take(size, alignment);
     }
 
+    void* allocate_exact(std::size_t size, std::size_t alignment) {
+        std::size_t capacity = size + alignment;
+        void* memory = blocks_.emplace_back(std::make_unique_for_overwrite<std::byte[]>(capacity)).get();
+        return std::align(alignment, size, memory, capacity);
+    }
+
 private:
-    static constexpr std::size_t kFirstBlock = 4096;
-    static constexpr std::size_t kMaxBlock = std::size_t{1} << 16;
+    static constexpr std::size_t kFirstBlock = 1024;
+    static constexpr std::size_t kMaxBlock = std::size_t{1} << 14;
 
     void* take(std::size_t size, std::size_t alignment) noexcept {
         void* memory = next_;
@@ -59,7 +67,179 @@ private:
 
 }  // namespace detail
 
+struct Root::Extra {
+    std::deque<std::string> texts;
+    std::unordered_map<const Field*, std::int64_t> part_sources;               // Field::bit from another value
+    std::unordered_map<const Field*, std::vector<std::uint8_t>> edited_bytes;  // Field::set_bytes
+    std::unordered_map<const Object*, std::int64_t> wide_bounds;               // Object::bound past 32 bits
+};
+
+Root::Extra& Root::ensure_extra() {
+    if (!extra_) {
+        extra_ = std::make_unique<Extra>();
+    }
+    return *extra_;
+}
+
 namespace {
+
+struct PartKey {
+    std::uint16_t list = 0;
+    FieldPart part;
+    friend bool operator==(const PartKey&, const PartKey&) = default;
+};
+
+struct PartKeyHash {
+    std::size_t operator()(const PartKey& key) const noexcept {
+        std::size_t hash = std::hash<const char*>{}(key.part.name.data());  // names are kept once
+        const auto mix = [&hash](std::size_t value) {
+            hash ^= value + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2);
+        };
+        mix(key.list);
+        mix(std::hash<const Formatter*>{}(key.part.formatter));
+        mix(std::hash<std::int64_t>{}(key.part.mask));
+        mix((static_cast<std::size_t>(key.part.type) << 8) | key.part.shift);
+        return hash;
+    }
+};
+
+// Append-only pool with wait-free indexed reads and stable element addresses.
+template <class T, std::size_t Shift, std::size_t MaxChunks>
+class ChunkedPool {
+public:
+    static constexpr std::size_t kChunkSize = std::size_t{1} << Shift;
+    static constexpr std::size_t kMask = kChunkSize - 1;
+
+    const T& operator[](std::size_t index) const noexcept {
+        const T* chunk = chunks_[index >> Shift].load(std::memory_order_acquire);
+        return chunk[index & kMask];
+    }
+
+    // Caller holds the pool mutex.
+    std::size_t push_back(T value) {
+        const std::size_t index = size_;
+        const std::size_t ci = index >> Shift;
+        const std::size_t slot = index & kMask;
+        if (slot == 0) {
+            if (ci >= MaxChunks) {
+                throw Error("shared pool limit reached");
+            }
+            auto owned = std::make_unique<T[]>(kChunkSize);
+            T* raw = owned.get();
+            owned_chunks_.push_back(std::move(owned));
+            raw[slot] = std::move(value);
+            chunks_[ci].store(raw, std::memory_order_release);
+        } else {
+            chunks_[ci].load(std::memory_order_relaxed)[slot] = std::move(value);
+        }
+        ++size_;
+        return index;
+    }
+
+    std::size_t size() const noexcept { return size_; }
+
+private:
+    std::array<std::atomic<T*>, MaxChunks> chunks_{};
+    std::vector<std::unique_ptr<T[]>> owned_chunks_;
+    std::size_t size_ = 0;
+};
+
+struct NameHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view text) const noexcept { return std::hash<std::string_view>{}(text); }
+};
+
+class SharedPools {
+public:
+    SharedPools() {
+        formatters_.push_back(nullptr);  // 0: no formatter
+        part_lists_.push_back({});       // 0: no parts
+    }
+
+    std::uint32_t name_id(std::string_view name) {
+        thread_local std::unordered_map<std::string_view, std::uint32_t> cache;
+        if (const auto hit = cache.find(name); hit != cache.end()) {
+            return hit->second;
+        }
+        const std::scoped_lock lock(mutex_);
+        if (const auto found = name_ids_.find(name); found != name_ids_.end()) {
+            const std::string_view stable = names_[found->second];
+            cache.emplace(stable, found->second);
+            return found->second;
+        }
+        const auto id = static_cast<std::uint32_t>(names_.push_back(std::string(name)));
+        const std::string_view stable = names_[id];
+        name_ids_.emplace(stable, id);
+        cache.emplace(stable, id);
+        return id;
+    }
+
+    std::string_view name_at(std::uint32_t id) const noexcept { return names_[id]; }
+
+    std::uint16_t formatter_id(const Formatter& formatter) {
+        thread_local std::unordered_map<const Formatter*, std::uint16_t> cache;
+        if (const auto hit = cache.find(&formatter); hit != cache.end()) {
+            return hit->second;
+        }
+        const std::scoped_lock lock(mutex_);
+        if (const auto found = formatter_ids_.find(&formatter); found != formatter_ids_.end()) {
+            cache.emplace(&formatter, found->second);
+            return found->second;
+        }
+        if (formatters_.size() > 0xFFFF) {
+            throw Error("too many value formats");
+        }
+        const auto id = static_cast<std::uint16_t>(formatters_.push_back(&formatter));
+        formatter_ids_.emplace(&formatter, id);
+        cache.emplace(&formatter, id);
+        return id;
+    }
+
+    const Formatter* formatter_at(std::uint16_t id) const noexcept { return formatters_[id]; }
+
+    std::uint16_t part_list_with(std::uint16_t list, const FieldPart& part) {
+        const PartKey key{list, part};
+        thread_local std::unordered_map<PartKey, std::uint16_t, PartKeyHash> cache;
+        if (const auto hit = cache.find(key); hit != cache.end()) {
+            return hit->second;
+        }
+        const std::scoped_lock lock(mutex_);
+        if (const auto found = part_list_ids_.find(key); found != part_list_ids_.end()) {
+            cache.emplace(key, found->second);
+            return found->second;
+        }
+        if (part_lists_.size() > 0xFFFF) {
+            throw Error("too many kinds of bit fields");
+        }
+        const std::span<const FieldPart> base = part_lists_[list];
+        auto storage = std::make_unique<FieldPart[]>(base.size() + 1);
+        std::copy(base.begin(), base.end(), storage.get());
+        storage[base.size()] = part;
+        const std::span<const FieldPart> span(storage.get(), base.size() + 1);
+        owned_parts_.push_back(std::move(storage));
+        const auto id = static_cast<std::uint16_t>(part_lists_.push_back(span));
+        part_list_ids_.emplace(key, id);
+        cache.emplace(key, id);
+        return id;
+    }
+
+    std::span<const FieldPart> part_list(std::uint16_t id) const noexcept { return part_lists_[id]; }
+
+private:
+    std::mutex mutex_;
+    ChunkedPool<std::string, 8, 1024> names_;
+    std::unordered_map<std::string_view, std::uint32_t, NameHash, std::equal_to<>> name_ids_;
+    ChunkedPool<const Formatter*, 8, 256> formatters_;
+    std::unordered_map<const Formatter*, std::uint16_t> formatter_ids_;
+    ChunkedPool<std::span<const FieldPart>, 8, 256> part_lists_;
+    std::vector<std::unique_ptr<FieldPart[]>> owned_parts_;
+    std::unordered_map<PartKey, std::uint16_t, PartKeyHash> part_list_ids_;
+};
+
+SharedPools& shared_pools() {
+    static SharedPools pools;
+    return pools;
+}
 
 constexpr std::int64_t kMaxListCount = 0x30000;  // seen ~0x2BABF in Cyberpunk 2077
 constexpr std::int64_t kMaxStringSize = 255;
@@ -347,7 +527,7 @@ Field& Field::part(FieldType type, std::string_view name, unsigned shift, std::i
 
 void Field::add_part(const FieldPart& part, std::int64_t value) {
     if (value != int_value()) {
-        root().part_sources_[this] = value;  // these bits are read from another field
+        root().ensure_extra().part_sources[this] = value;  // these bits are read from another field
         flags_ |= kPartSource;
     }
     parts_ = root().part_list_with(parts_, part);
@@ -359,7 +539,7 @@ std::span<const FieldPart> Field::parts() const noexcept {
 
 std::int64_t Field::part_value(std::size_t index) const {
     const FieldPart& part = parts()[index];
-    const std::int64_t value = (flags_ & kPartSource) != 0 ? root().part_sources_.at(this) : int_value();
+    const std::int64_t value = (flags_ & kPartSource) != 0 ? root().extra_->part_sources.at(this) : int_value();
     return (value >> part.shift) & part.mask;
 }
 
@@ -397,7 +577,7 @@ void Field::set_part(std::size_t index, std::int64_t value) {
 }
 
 const std::vector<std::uint8_t>& Field::edited() const {
-    return root().edited_bytes_.at(this);
+    return root().extra_->edited_bytes.at(this);
 }
 
 std::span<const std::uint8_t> Field::bytes() const {
@@ -430,7 +610,7 @@ void Field::set_bytes(std::vector<std::uint8_t> bytes) {
         throw Error(std::format("{} is not a gap", name()));
     }
     store(static_cast<std::int64_t>(bytes.size()));
-    root().edited_bytes_[this] = std::move(bytes);
+    root().ensure_extra().edited_bytes[this] = std::move(bytes);
     flags_ |= kEditedBytes;
 }
 
@@ -524,9 +704,12 @@ Object::Object(Node* parent, std::string_view name, std::optional<std::size_t> i
 
 std::int64_t Object::own_bound() const noexcept {
     if (bound_end_ == kWide) {
-        const auto& wide = root().wide_bounds_;
-        const auto found = wide.find(this);
-        return found != wide.end() ? found->second : kNoMax;
+        const auto* extra = root().extra_.get();
+        if (!extra) {
+            return kNoMax;
+        }
+        const auto found = extra->wide_bounds.find(this);
+        return found != extra->wide_bounds.end() ? found->second : kNoMax;
     }
     return bound_end_ == kNone ? kNoMax : bound_end_;
 }
@@ -703,7 +886,7 @@ Object& Object::bound(std::int64_t size_left) {
         bound_end_ = static_cast<std::uint32_t>(end);
     } else {
         bound_end_ = kWide;  // a broken size; the reads past it fail all the same
-        root().wide_bounds_[this] = end;
+        root().ensure_extra().wide_bounds[this] = end;
     }
     return *this;
 }
@@ -789,23 +972,33 @@ Object& Root::node(std::string_view name) {
 }
 
 void Root::shrink_children() {
-    std::vector<Branch*> branches{this};
-    while (!branches.empty()) {
-        Branch& branch = *branches.back();
-        branches.pop_back();
-        const std::uint32_t count = branch.child_count_;
-        Node** exact = nullptr;
-        if (count != 0) {
-            exact = static_cast<Node**>(arena_->allocate(count * sizeof(Node*), alignof(Node*)));
-            std::uninitialized_copy_n(branch.children_, count, exact);
-        }
-        branch.children_ = exact;
-        branch.child_capacity_ = count;
+    std::vector<Branch*> all;
+    std::vector<Branch*> stack{this};
+    std::size_t total_children = 0;
+    while (!stack.empty()) {
+        Branch& branch = *stack.back();
+        stack.pop_back();
+        all.push_back(&branch);
+        total_children += branch.child_count_;
         for (Node* child : branch.children()) {
             if (child->kind() <= NodeKind::List) {
-                branches.push_back(static_cast<Branch*>(child));
+                stack.push_back(static_cast<Branch*>(child));
             }
         }
+    }
+    Node** cursor = total_children != 0
+                        ? static_cast<Node**>(arena_->allocate_exact(total_children * sizeof(Node*), alignof(Node*)))
+                        : nullptr;
+    for (Branch* branch : all) {
+        const std::uint32_t count = branch->child_count_;
+        if (count != 0) {
+            std::uninitialized_copy_n(branch->children_, count, cursor);
+            branch->children_ = cursor;
+            cursor += count;
+        } else {
+            branch->children_ = nullptr;
+        }
+        branch->child_capacity_ = count;
     }
     child_arena_.reset();
 }
@@ -833,57 +1026,41 @@ bool Root::big_endian() const noexcept {
 }
 
 std::uint32_t Root::name_id(std::string_view name) {
-    if (const auto found = name_ids_.find(name); found != name_ids_.end()) {
-        return found->second;
-    }
-    const auto id = static_cast<std::uint32_t>(name_list_.size());
-    const auto added = name_ids_.emplace(std::string(name), id).first;
-    name_list_.push_back(added->first);
-    return id;
+    return shared_pools().name_id(name);
+}
+
+std::string_view Root::name_at(std::uint32_t id) const noexcept {
+    return shared_pools().name_at(id);
 }
 
 std::uint32_t Root::add_text(std::string text) {
-    texts_.push_back(std::move(text));
-    return static_cast<std::uint32_t>(texts_.size() - 1);
+    auto& texts = ensure_extra().texts;
+    texts.push_back(std::move(text));
+    return static_cast<std::uint32_t>(texts.size() - 1);
+}
+
+std::string& Root::text(std::uint32_t id) noexcept {
+    return extra_->texts[id];
+}
+
+const std::string& Root::text(std::uint32_t id) const noexcept {
+    return extra_->texts[id];
 }
 
 std::uint16_t Root::formatter_id(const Formatter& formatter) {
-    if (const auto found = formatter_ids_.find(&formatter); found != formatter_ids_.end()) {
-        return found->second;
-    }
-    if (formatter_list_.size() > 0xFFFF) {
-        throw Error("too many value formats in one bank");
-    }
-    const auto id = static_cast<std::uint16_t>(formatter_list_.size());
-    formatter_ids_.emplace(&formatter, id);
-    formatter_list_.push_back(&formatter);
-    return id;
+    return shared_pools().formatter_id(formatter);
 }
 
-std::size_t Root::PartKeyHash::operator()(const PartKey& key) const noexcept {
-    std::size_t hash = std::hash<const char*>{}(key.part.name.data());  // names are kept once
-    const auto mix = [&hash](std::size_t value) { hash ^= value + 0x9E3779B97F4A7C15ULL + (hash << 6) + (hash >> 2); };
-    mix(key.list);
-    mix(std::hash<const Formatter*>{}(key.part.formatter));
-    mix(std::hash<std::int64_t>{}(key.part.mask));
-    mix(static_cast<std::size_t>(key.part.type) << 8 | key.part.shift);
-    return hash;
+const Formatter* Root::formatter_at(std::uint16_t id) const noexcept {
+    return shared_pools().formatter_at(id);
 }
 
 std::uint16_t Root::part_list_with(std::uint16_t list, const FieldPart& part) {
-    const PartKey key{list, part};
-    if (const auto found = part_list_ids_.find(key); found != part_list_ids_.end()) {
-        return found->second;
-    }
-    if (part_lists_.size() > 0xFFFF) {
-        throw Error("too many kinds of bit fields in one bank");
-    }
-    auto parts = part_lists_[list];
-    parts.push_back(part);
-    const auto id = static_cast<std::uint16_t>(part_lists_.size());
-    part_lists_.push_back(std::move(parts));
-    part_list_ids_.emplace(key, id);
-    return id;
+    return shared_pools().part_list_with(list, part);
+}
+
+std::span<const FieldPart> Root::part_list(std::uint16_t id) const noexcept {
+    return shared_pools().part_list(id);
 }
 
 void Root::remove_node(Node& node) {
@@ -945,7 +1122,10 @@ void Root::unlink_count(const Field& field) {
 }
 
 void Root::drop_edited_bytes(const Node& removed) {
-    std::erase_if(edited_bytes_, [&removed](const auto& entry) { return detail::is_within(entry.first, removed); });
+    if (!extra_) {
+        return;
+    }
+    std::erase_if(extra_->edited_bytes, [&removed](const auto& entry) { return detail::is_within(entry.first, removed); });
 }
 
 void Root::add_string(std::string text) {
