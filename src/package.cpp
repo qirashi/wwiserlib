@@ -363,6 +363,9 @@ std::vector<std::uint8_t> Package::original(std::uint64_t offset, std::uint64_t 
 
 // The offsets of an opened package are only right for its file as it was.
 void Package::check_source() const {
+    if (in_memory()) {
+        return;
+    }
     std::error_code error;
     const auto size = std::filesystem::file_size(source_, error);
     const bool same = !error && size == file_size_ && std::filesystem::last_write_time(source_, error) == source_time_;

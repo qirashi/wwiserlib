@@ -61,6 +61,9 @@ public:
     const std::filesystem::path& source() const noexcept { return source_; }
     // Reads the whole file into memory so its file on disk can be replaced.
     void load_from_disk();
+    // Checks that an opened file on disk still matches its original size and
+    // modification time; throws ReaderError if changed. No-op for in-memory packages.
+    void check_source() const;
 
     // All tables in file order: banks, sounds, externals.
     const std::vector<PackageEntry>& entries() const noexcept { return entries_; }
@@ -146,7 +149,6 @@ private:
     std::size_t index_of(const PackageEntry& entry) const;
     bool in_memory() const noexcept { return source_.empty(); }
     std::vector<std::uint8_t> original(std::uint64_t offset, std::uint64_t size) const;
-    void check_source() const;
     std::vector<std::uint8_t> plan(std::vector<Piece>& pieces) const;
     void write_pieces(std::span<const std::uint8_t> header, std::span<const Piece> pieces, const Sink& sink) const;
     std::vector<std::uint8_t> write_header(std::vector<std::size_t>& records) const;
