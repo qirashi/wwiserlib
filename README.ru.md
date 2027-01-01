@@ -24,18 +24,32 @@
 Нужны CMake 3.25+ и компилятор C++20 с `std::format`; для пресетов `gcc` — ещё Ninja.
 Проверено на GCC (MinGW) и MSVC (Visual Studio 2026) под Windows.
 
-`build.cmd` (Windows) или `build.sh` собирает GCC Release и кладёт чистый релиз в `build/release/`:
+Запустите `build.cmd` для выбора сборки. Enter выбирает Windows GCC Release. Для Linux из Windows
+используется дистрибутив WSL по умолчанию. Под Linux запустите `sh build.sh [release|debug|package]`.
+Нужны GCC, Ninja и GNU tar. Релиз для Linux x86-64 собирается на Ubuntu 24.04.
+
+| Команда в Windows | Сборка |
+|---|---|
+| `build.cmd gcc` | Windows GCC (MinGW) |
+| `build.cmd msvc` | Windows MSVC (Visual Studio 2026 x64) |
+| `build.cmd linux` | Linux GCC через WSL |
+| `build.cmd all` | Все три сборки Release |
+| `build.cmd package` | Все три релизных архива и SHA256SUMS.txt |
+
+Для отдельной платформы добавьте `debug` для отладочной сборки или `package` для релизного архива.
+Локальные сборки устанавливаются в `build/install/<release|debug>/<windows-gcc|windows-msvc|linux-gcc>/`.
+В архивы в `dist/` входят те же файлы из чистой установки Release.
 
 ```
-build/release/LICENSE                 лицензия MIT
-build/release/include/wwiser/*.h      заголовки
-build/release/lib/libwwiser.a         библиотека
-build/release/lib/cmake/wwiser/       для find_package(wwiser)
-build/release/bin/wwiser-dump.exe     дамп банков в XML
-build/release/bin/wwiser-pck.exe      список и извлечение .pck
+LICENSE                 лицензия MIT
+include/wwiser/*.h      заголовки
+lib/libwwiser.a         библиотека (wwiser.lib для MSVC)
+lib/cmake/wwiser/       для find_package(wwiser)
+bin/wwiser-dump.exe     дамп банков в XML
+bin/wwiser-pck.exe      список и извлечение .pck
 ```
 
-`test.cmd` или `test.sh` собирает то же с тестами и запускает их; аргументы передаются в `ctest`
+`test.cmd` или `test.sh` собирает и запускает тесты с GCC. Аргументы передаются в `ctest`
 (`test.cmd -R package`). Вручную — пресеты `gcc`, `gcc-release` и `msvc`:
 
 ```
@@ -45,14 +59,14 @@ ctest --preset gcc-release
 ```
 
 Тесты собираются только на GCC и скачивают Catch2 через FetchContent. Банков игр в репозитории нет:
-тесты, которым они нужны, ищут их в `testdata/` и пропускаются, если папка пуста. `libwwiser.a` подходит только
-для GCC (MinGW). С другим компилятором проще подключить исходники через `add_subdirectory`.
+тесты, которым они нужны, ищут их в `testdata/` и пропускаются, если папка пуста. Выберите архив для своей платформы и компилятора
+или подключите исходники через `add_subdirectory`.
 
 ## Использование
 
 ```cmake
 add_subdirectory(external/wwiserlib)
-# или: find_package(wwiser REQUIRED) с -DCMAKE_PREFIX_PATH=<путь>/build/release
+# или: find_package(wwiser REQUIRED) с -DCMAKE_PREFIX_PATH=<путь>/build/install/release/windows-gcc
 target_link_libraries(app PRIVATE wwiser::wwiser)
 ```
 

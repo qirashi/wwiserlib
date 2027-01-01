@@ -24,18 +24,32 @@ Bank versions from v26 (Wwise 2007) to v172 (Wwise 2025.1). Checked on real game
 Requires CMake 3.25+ and a C++20 compiler with `std::format`; the `gcc` presets also need Ninja.
 Checked with GCC (MinGW) and MSVC (Visual Studio 2026) on Windows.
 
-`build.cmd` (Windows) or `build.sh` builds a GCC Release and installs a clean copy into `build/release/`:
+Run `build.cmd` to choose a build. Enter selects Windows GCC Release. Linux builds from Windows use
+the default WSL distribution. On Linux, run `sh build.sh [release|debug|package]` with GCC, Ninja
+and GNU tar. The Linux x86-64 release is built on Ubuntu 24.04.
+
+| Windows command | Build |
+|---|---|
+| `build.cmd gcc` | Windows GCC (MinGW) |
+| `build.cmd msvc` | Windows MSVC (Visual Studio 2026 x64) |
+| `build.cmd linux` | Linux GCC via WSL |
+| `build.cmd all` | All three Release builds |
+| `build.cmd package` | All three release archives and SHA256SUMS.txt |
+
+For a single target, append `debug` or `package` to select a Debug build or a release archive.
+Local builds install to `build/install/<release|debug>/<windows-gcc|windows-msvc|linux-gcc>/`.
+Packages in `dist/` contain the same files from a clean Release install.
 
 ```
-build/release/LICENSE                 MIT license
-build/release/include/wwiser/*.h      headers
-build/release/lib/libwwiser.a         library
-build/release/lib/cmake/wwiser/       for find_package(wwiser)
-build/release/bin/wwiser-dump.exe     XML dump of banks
-build/release/bin/wwiser-pck.exe      .pck listing and extraction
+LICENSE                 MIT license
+include/wwiser/*.h      headers
+lib/libwwiser.a         library (wwiser.lib with MSVC)
+lib/cmake/wwiser/       for find_package(wwiser)
+bin/wwiser-dump.exe     XML dump of banks
+bin/wwiser-pck.exe      .pck listing and extraction
 ```
 
-`test.cmd` or `test.sh` builds the same with the tests and runs them; arguments go to `ctest`
+`test.cmd` or `test.sh` builds and runs the GCC tests. Arguments go to `ctest`
 (`test.cmd -R package`). By hand, use the `gcc`, `gcc-release` and `msvc` presets:
 
 ```
@@ -45,14 +59,14 @@ ctest --preset gcc-release
 ```
 
 Tests build with GCC only and fetch Catch2 through FetchContent. Game banks aren't in the repository:
-tests that need them look in `testdata/` and are skipped when it is empty. `libwwiser.a` works with GCC (MinGW)
-only; with another compiler, add the sources with `add_subdirectory`.
+tests that need them look in `testdata/` and are skipped when it is empty. Use the package for your compiler and platform
+or build from source with `add_subdirectory`.
 
 ## Usage
 
 ```cmake
 add_subdirectory(external/wwiserlib)
-# or: find_package(wwiser REQUIRED) with -DCMAKE_PREFIX_PATH=<path>/build/release
+# or: find_package(wwiser REQUIRED) with -DCMAKE_PREFIX_PATH=<path>/build/install/release/windows-gcc
 target_link_libraries(app PRIVATE wwiser::wwiser)
 ```
 

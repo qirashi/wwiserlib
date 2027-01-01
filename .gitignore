@@ -33,6 +33,7 @@
 
 # Build
 build/
+dist/
 out/
 .vs/
 CMakeUserPresets.json
