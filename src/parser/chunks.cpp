@@ -263,13 +263,17 @@ void process_string_mapping_chunk(Object& chunk) {
 void load_media_index(Object& chunk) {
     // CAkBankMgr::LoadMediaIndex
     chunk.set_name("MediaIndex");
-    constexpr std::int64_t kEntrySize = 0x0C;
-    const auto count = chunk.last_int() / kEntrySize;
+    const bool has_padding = chunk.root().version() > 172;
+    const std::int64_t entry_size = has_padding ? 0x10 : 0x0C;
+    const auto count = chunk.last_int() / entry_size;
 
     for (Object& media : chunk.list("pLoadedMedia", "MediaHeader", count)) {
         media.sid("id").fnv(HashType::None);
         media.u32x("uOffset");
         media.u32x("uSize");
+        if (has_padding) {
+            media.u32x("uPadding");
+        }
     }
 }
 

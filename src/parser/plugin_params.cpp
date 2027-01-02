@@ -263,7 +263,7 @@ void meter_params(Object& parent, std::int64_t size) {
             obj.u8x("NonRTPC.bApplyDownstreamVolume");
         }
         obj.u32x("NonRTPC.uGameParamID");
-    } else {  // v172+
+    } else if (size < 0x28) {  // v172+
         obj.u16("MeterParams.gap4");
         obj.u32("MeterParams.mixdownCfg.uFullCfg");
         obj.u8x("MeterParams.bApplyDownstreamVolume");
@@ -271,6 +271,15 @@ void meter_params(Object& parent, std::int64_t size) {
         obj.u32x("BallisticParams.uGameParamID");
         read_f32s(obj, {"BallisticParams.fAttack", "BallisticParams.fHold", "BallisticParams.fRelease",
                         "BallisticParams.fMin", "BallisticParams.fMax"});
+    } else {  // v176+
+        obj.u16("MeterParams.gap4");
+        obj.u32("MeterParams.mixdownCfg.uFullCfg");
+        obj.u8x("MeterParams.bApplyDownstreamVolume");
+        obj.u8x("MeterParams.bInfiniteHold");
+        obj.f32("MeterParams.fInputGain");
+        obj.u32x("BallisticParams.uGameParamID");
+        read_f32s(obj, {"BallisticParams.fAttack", "BallisticParams.fHold", "BallisticParams.fRelease",
+                        "BallisticParams.fMin", "BallisticParams.fMax", "BallisticParams.fGain"});
     }
     obj.consume();
 }

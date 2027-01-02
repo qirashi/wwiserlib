@@ -226,7 +226,9 @@ void music_track_set_initial_values(Object& parent, HircClass& cls) {
         }
     }
 
-    obj.s32("iLookAheadTime");
+    if (version <= 172) {
+        obj.s32("iLookAheadTime");
+    }
 
     if (version <= 26) {
         read_old_track_playlist(obj);

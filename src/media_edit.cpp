@@ -25,11 +25,19 @@ namespace {
 using detail::editable;
 
 constexpr std::size_t kDefaultAlignment = 16;  // AK_BANK_PLATFORM_DATA_ALIGNMENT
-constexpr std::size_t kEntrySize = 12;         // AkBank::MediaHeader: id, offset, size
 constexpr std::size_t kChunkHeaderSize = 8;
 constexpr std::string_view kEntryLabel = "media entry";
 constexpr std::string_view kChunksLabel = "media chunks";
 constexpr std::string_view kPaddingLabel = "padding";
+
+// AkBank::MediaHeader gained a 4-byte reserved/padding word after v172 (Wwise 2026.1).
+std::size_t entry_words(const Root& bank) noexcept {
+    return bank.version() > 172 ? 4 : 3;
+}
+
+std::size_t entry_size(const Root& bank) noexcept {
+    return entry_words(bank) * sizeof(std::uint32_t);
+}
 
 // A .wem as the bank stores it now: a part of the payload.
 struct StoredMedia {
@@ -171,8 +179,9 @@ const Insertion* chunks_insertion(const Root& bank) {
 // DATA payload of DIDX + DATA chunks added to a bank that had none.
 std::span<const std::uint8_t> new_chunks_payload(const Root& bank, const Insertion& insertion) {
     const auto values = decode_u32s(bank, insertion.bytes);  // DIDX, size, entries..., DATA, size
-    const auto count = values.at(1) / kEntrySize;
-    return std::span(insertion.bytes).subspan(kChunkHeaderSize * 2 + count * kEntrySize);
+    const auto size = entry_size(bank);
+    const auto count = values.at(1) / size;
+    return std::span(insertion.bytes).subspan(kChunkHeaderSize * 2 + count * size);
 }
 
 // Media of DIDX + DATA chunks added to a bank that had none.
@@ -182,13 +191,14 @@ std::vector<StoredMedia> new_chunk_media(const Root& bank) {
         return {};
     }
     const auto values = decode_u32s(bank, insertion->bytes);
-    const auto count = values.at(1) / kEntrySize;
+    const auto words = entry_words(bank);
+    const auto count = values.at(1) / (words * sizeof(std::uint32_t));
     const auto payload = new_chunks_payload(bank, *insertion);
     std::vector<StoredMedia> media;
     for (std::size_t i = 0; i < count; ++i) {
-        const auto id = decoded_id(values.at(2 + i * 3));
-        const auto offset = values.at(3 + i * 3);
-        media.push_back(payload_part(payload.size(), id, offset, values.at(4 + i * 3)));
+        const auto id = decoded_id(values.at(2 + i * words));
+        const auto offset = values.at(3 + i * words);
+        media.push_back(payload_part(payload.size(), id, offset, values.at(4 + i * words)));
     }
     return media;
 }
@@ -258,6 +268,9 @@ std::vector<std::uint8_t> entry_bytes(const Root& bank, const MediaSlot& slot, s
     std::vector<std::uint8_t> bytes = encode_field(bank, FieldType::U32, slot.id);
     append_u32(bytes, bank, offset);
     append_u32(bytes, bank, slot.data.size());
+    if (bank.version() > 172) {
+        append_u32(bytes, bank, 0);
+    }
     return bytes;
 }
 
@@ -342,7 +355,7 @@ void store_in_new_chunks(Root& bank, const std::vector<MediaSlot>& slots) {
 
     const auto tag = [](std::string_view text) { return std::vector<std::uint8_t>(text.begin(), text.end()); };
     std::vector<std::uint8_t> bytes = tag("DIDX");
-    append_u32(bytes, bank, slots.size() * kEntrySize);
+    append_u32(bytes, bank, slots.size() * entry_size(bank));
     for (std::size_t i = 0; i < slots.size(); ++i) {
         append(bytes, entry_bytes(bank, slots[i], layout.offsets[i]));
     }

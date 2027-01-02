@@ -366,3 +366,87 @@ TEST_CASE("large arena allocation succeeds with many list items") {
     CHECK(root->error_count() == 0);
     CHECK(hirc_items(*root).size() == kItems);
 }
+
+TEST_CASE("replace_media and add_media preserve 16-byte DIDX entries in v176") {
+    BankBuilder header;
+    header.u32(176).u32(1).u32(0).u32(16).u32(0).u32(30).zeros(16);
+
+    BankBuilder didx;
+    didx.u32(5005).u32(0).u32(4).u32(0);
+    didx.u32(6006).u32(16).u32(5).u32(0);
+
+    BankBuilder data;
+    data.tag("RIFF").zeros(12).tag("WAVE!");
+
+    BankBuilder bank;
+    bank.chunk("BKHD", header).chunk("DIDX", didx).chunk("DATA", data);
+
+    auto root = parse(bank);
+    REQUIRE(root->error_count() == 0);
+
+    const std::vector<std::uint8_t> replacement(20, 0xCC);
+    REQUIRE(replace_media(*root, 5005, replacement));
+    const std::vector<std::uint8_t> added(8, 0xDD);
+    REQUIRE(add_media(*root, 7007, added));
+
+    const auto again = reparse(*root);
+    REQUIRE(again->error_count() == 0);
+    const auto media = bank_media(*again);
+    REQUIRE(media.size() == 3);
+    CHECK(media[0].id == 5005);
+    CHECK(media[0].offset == 0);
+    CHECK(media[0].size == 20);
+    CHECK(media[1].id == 6006);
+    CHECK(media[1].offset == 32);
+    CHECK(media[1].size == 5);
+    CHECK(media[2].id == 7007);
+    CHECK(media[2].offset == 48);
+    CHECK(media[2].size == 8);
+
+    const Object& index = object_of(*again, "MediaIndex");
+    CHECK(field_of(index, "dwChunkSize").int_value() == 48);
+    const Node& entries = child_of(index, NodeKind::List, "pLoadedMedia");
+    REQUIRE(entries.children().size() == 3);
+    for (std::size_t i = 0; i < 3; ++i) {
+        CHECK(field_of(child_object(entries, i), "uPadding").int_value() == 0);
+    }
+    CHECK(text_of(media_bytes(*again, media[0])) == std::string(20, '\xCC'));
+    CHECK(text_of(media_bytes(*again, media[1])) == "WAVE!");
+    CHECK(text_of(media_bytes(*again, media[2])) == std::string(8, '\xDD'));
+}
+
+TEST_CASE("add_media creates 16-byte DIDX entries in a v176 bank without DIDX") {
+    BankBuilder header;
+    header.u32(176).u32(1).u32(0).u32(16).u32(0).u32(30).zeros(16);
+    BankBuilder bank;
+    bank.chunk("BKHD", header);
+
+    auto root = parse(bank);
+    REQUIRE(root->error_count() == 0);
+    const std::vector<std::uint8_t> first(6, 0xAA);
+    const std::vector<std::uint8_t> second(10, 0xBB);
+    REQUIRE(add_media(*root, 1111, first));
+    REQUIRE(add_media(*root, 2222, second));
+
+    const auto in_memory = bank_media(*root);
+    REQUIRE(in_memory.size() == 2);
+    CHECK(in_memory[0].id == 1111);
+    CHECK(in_memory[1].id == 2222);
+
+    const auto again = reparse(*root);
+    REQUIRE(again->error_count() == 0);
+    const auto media = bank_media(*again);
+    REQUIRE(media.size() == 2);
+    CHECK(media[0].offset == 0);
+    CHECK(media[0].size == 6);
+    CHECK(media[1].offset == 16);
+    CHECK(media[1].size == 10);
+    const Object& index = object_of(*again, "MediaIndex");
+    CHECK(field_of(index, "dwChunkSize").int_value() == 32);
+    const Node& entries = child_of(index, NodeKind::List, "pLoadedMedia");
+    REQUIRE(entries.children().size() == 2);
+    CHECK(field_of(child_object(entries, 0), "uPadding").int_value() == 0);
+    CHECK(field_of(child_object(entries, 1), "uPadding").int_value() == 0);
+    CHECK(text_of(media_bytes(*again, media[0])) == std::string(6, '\xAA'));
+    CHECK(text_of(media_bytes(*again, media[1])) == std::string(10, '\xBB'));
+}

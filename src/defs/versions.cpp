@@ -53,6 +53,7 @@ constexpr std::uint32_t kKnownVersions[] = {
     169,  // 2025.1.1-B
     171,  // 2025.1.2-B
     172,  // 2025.1.3
+    176,  // 2026.1
 };
 
 constexpr std::array<std::pair<std::uint32_t, std::uint32_t>, 5> kCustomVersions = {{
