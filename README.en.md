@@ -16,8 +16,10 @@ A C++20 library for Wwise SoundBanks (`.bnk`) and file packages (`.pck`). No dep
   packages are read from disk on demand.
 - Finds banks and events through SoundbanksInfo without parsing the banks.
 
-Bank versions from v26 (Wwise 2007) to v172 (Wwise 2025.1). Checked on real games: v135
-(World of Tanks Blitz) and v150 (World of Tanks); other versions are ported from wwiser's code.
+Bank versions from v26 (Wwise 2007) to v176 (Wwise 2026.1). Checked on real games: v46 (Limbo),
+v135 (World of Tanks Blitz), v140 (Atomic Heart, The Callisto Protocol) and v150 (World of
+Tanks); generated banks for v145, v154, v172 and v176 are verified too, other versions are
+ported from wwiser's code.
 
 [Quick start](#quick-start) · [Examples](#library-examples) · [Tools](#tools) · [Build](#building) · [Tests](#tests)
 
